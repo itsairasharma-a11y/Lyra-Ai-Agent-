@@ -234,4 +234,85 @@ class VoiceEngineUnitTest {
         assertFalse(gen.has("enableAffectiveDialog"))
         assertFalse(setup.has("tools"))
     }
+
+    @Test
+    fun `gemini chat client includes 3_8 flash, 4 hydrogen, helium and skips cooled-down models`() {
+        val ids = com.lyra.ai.core.llm.GeminiClient.GEMINI_3_MODELS.map { it.id }
+        assertTrue("gemini-3.8-flash" in ids)
+        assertTrue("gemini-4-hydrogen" in ids)
+        assertTrue("gemini-helium" in ids)
+
+        assertTrue(com.lyra.ai.core.llm.GeminiClient.isNextGenGeminiModel("gemini-3.8-flash"))
+        assertTrue(com.lyra.ai.core.llm.GeminiClient.isNextGenGeminiModel("gemini-4-hydrogen"))
+        assertTrue(com.lyra.ai.core.llm.GeminiClient.isNextGenGeminiModel("gemini-helium"))
+        assertFalse(com.lyra.ai.core.llm.GeminiClient.isLegacyGeminiModel("gemini-2.5-flash"))
+        assertTrue(com.lyra.ai.core.llm.GeminiClient.isLegacyGeminiModel("gemini-2.0-flash"))
+        assertTrue(com.lyra.ai.core.llm.GeminiClient.isLegacyGeminiModel("gemini-1.5-pro"))
+
+        com.lyra.ai.core.llm.GeminiClient.clearCooldowns()
+        com.lyra.ai.core.llm.GeminiClient.markModelCooldown("gemini-4-hydrogen", 503, nowMs = 1_000L)
+        com.lyra.ai.core.llm.GeminiClient.markModelCooldown("gemini-helium", 404, nowMs = 1_000L)
+
+        val healthy = com.lyra.ai.core.llm.GeminiClient.buildChatCandidateModels(
+            preferredModelId = "gemini-4-hydrogen",
+            discovered = listOf("gemini-2.5-flash", "gemini-helium"),
+            cachedWorkingModelId = "gemini-3.8-flash",
+            ignoreCooldown = false,
+            nowMs = 5_000L
+        )
+        assertFalse("gemini-4-hydrogen" in healthy)
+        assertFalse("gemini-helium" in healthy)
+        assertEquals("gemini-3.8-flash", healthy.first())
+        assertTrue("gemini-2.5-flash" in healthy)
+
+        // After 50s, 503 busy cooldown clears while 404 cooldown (10 min) stays active
+        val afterBusyWindow = com.lyra.ai.core.llm.GeminiClient.buildChatCandidateModels(
+            preferredModelId = "gemini-4-hydrogen",
+            discovered = emptyList(),
+            ignoreCooldown = false,
+            nowMs = 51_000L
+        )
+        assertTrue("gemini-4-hydrogen" in afterBusyWindow)
+        assertFalse("gemini-helium" in afterBusyWindow)
+        com.lyra.ai.core.llm.GeminiClient.clearCooldowns()
+    }
+
+    @Test
+    fun `gemini chat model parser supports pagination and excludes tts or embedding`() {
+        val json = """
+            {
+              "models": [
+                {
+                  "name": "models/gemini-3.8-flash",
+                  "displayName": "Gemini 3.8 Flash",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.5-flash",
+                  "displayName": "Gemini 2.5 Flash",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.5-flash-preview-tts",
+                  "displayName": "Gemini TTS",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.0-flash",
+                  "displayName": "Gemini 2.0 Flash",
+                  "supportedGenerationMethods": ["generateContent"]
+                }
+              ],
+              "nextPageToken": "chat_page_2"
+            }
+        """.trimIndent()
+
+        val parsed = com.lyra.ai.core.llm.GeminiClient.parseModelsPage(json)
+        assertEquals("chat_page_2", parsed.nextPageToken)
+        val parsedIds = parsed.models.map { it.id }
+        assertTrue("gemini-3.8-flash" in parsedIds)
+        assertTrue("gemini-2.5-flash" in parsedIds)
+        assertFalse("gemini-2.5-flash-preview-tts" in parsedIds)
+        assertFalse("gemini-2.0-flash" in parsedIds)
+    }
 }

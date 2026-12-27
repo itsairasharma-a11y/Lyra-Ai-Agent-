@@ -259,13 +259,19 @@ class SettingsViewModel(
             local.update { it.copy(isBusy = true, statusMessage = "Models list fetch ho rahi hai...") }
             llmRouter.providerFor(active, baseUrl).listModels(key).fold(
                 onSuccess = { models ->
+                    val merged = if (active == LlmProviderType.GEMINI) {
+                        (models + com.lyra.ai.core.llm.GeminiClient.GEMINI_3_MODELS)
+                            .distinctBy { it.id.lowercase() }
+                    } else {
+                        models
+                    }
                     local.update {
                         it.copy(
                             isBusy = false,
-                            availableModels = models,
+                            availableModels = merged,
                             showModelsDialog = true,
                             isLiveModelsDialog = false,
-                            statusMessage = if (models.isEmpty()) "Koi model nahi mila." else null
+                            statusMessage = if (merged.isEmpty()) "Koi model nahi mila." else null
                         )
                     }
                 },

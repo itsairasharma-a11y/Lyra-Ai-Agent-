@@ -795,7 +795,7 @@ fun VoiceEngineScreen(
 
                         if (activeProvider == LlmProviderType.GEMINI) {
                             Text(
-                                text = "Gemini 3 Series (1-tap choose)",
+                                text = "Gemini Chat Models (Auto-fallback active)",
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.ExtraBold),
                                 color = palette.cyanGlow
                             )
@@ -805,9 +805,9 @@ fun VoiceEngineScreen(
                                     .horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                GeminiClient.GEMINI_3_MODELS.take(5).forEachIndexed { idx, model ->
+                                GeminiClient.GEMINI_3_MODELS.forEachIndexed { idx, model ->
                                     val selected = modelInput == model.id
-                                    val chipColor = when (idx) {
+                                    val chipColor = when (idx % 5) {
                                         0 -> palette.accentMint
                                         1 -> palette.accentEnd
                                         2 -> palette.accentStart
