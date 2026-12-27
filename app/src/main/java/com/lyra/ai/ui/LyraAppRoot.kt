@@ -1,0 +1,631 @@
+package com.lyra.ai.ui
+
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import com.lyra.ai.AppContainer
+import com.lyra.ai.core.tools.impl.PlayMusicTool
+import com.lyra.ai.core.voice.LiveVoiceState
+import com.lyra.ai.core.voice.LyraLiveService
+import com.lyra.ai.ui.components.LyraBackground
+import com.lyra.ai.ui.components.LyraBottomBar
+import com.lyra.ai.ui.components.LyraDrawerContent
+import com.lyra.ai.ui.components.LyraRoute
+import com.lyra.ai.ui.components.RainbowGlowBorderOverlay
+import com.lyra.ai.ui.components.SafetyApprovalBanner
+import com.lyra.ai.ui.screens.SplashScreen
+import com.lyra.ai.ui.screens.accessibility.AccessibilitySetupScreen
+import com.lyra.ai.ui.screens.agentic.AgenticModeScreen
+import com.lyra.ai.ui.screens.browser.BrowserScreen
+import com.lyra.ai.ui.screens.calling.CallingScreen
+import com.lyra.ai.ui.screens.chat.ChatScreen
+import com.lyra.ai.ui.screens.chat.ChatViewModel
+import com.lyra.ai.ui.screens.coding.CodingScreen
+import com.lyra.ai.ui.screens.home.HomeScreen
+import com.lyra.ai.ui.screens.home.HomeViewModel
+import com.lyra.ai.ui.screens.journal.JournalScreen
+import com.lyra.ai.ui.screens.notifications.NotificationsScreen
+import com.lyra.ai.ui.screens.onboarding.OnboardingScreen
+import com.lyra.ai.ui.screens.onboarding.OnboardingViewModel
+import com.lyra.ai.ui.screens.scan.ScanScreen
+import com.lyra.ai.ui.screens.settings.ActionLogScreen
+import com.lyra.ai.ui.screens.settings.SettingsScreen
+import com.lyra.ai.ui.screens.settings.SettingsViewModel
+import com.lyra.ai.ui.screens.settings.TypingSettingsScreen
+import com.lyra.ai.ui.screens.settings.VoiceEngineScreen
+import com.lyra.ai.ui.screens.terminal.TerminalScreen
+import com.lyra.ai.ui.screens.terminal.TerminalViewModel
+import com.lyra.ai.ui.screens.touchguard.TouchGuardScreen
+import com.lyra.ai.ui.screens.yaadein.YaadeinScreen
+import com.lyra.ai.ui.screens.yaadein.YaadeinViewModel
+import com.lyra.ai.ui.theme.LyraTheme
+import com.lyra.ai.ui.theme.ThemeMode
+import kotlinx.coroutines.launch
+
+@Composable
+fun LyraAppRoot(container: AppContainer) {
+    val prefs by container.prefsRepo.prefsFlow.collectAsStateWithLifecycle(initialValue = null)
+    val safetyRequest by container.safetyGate.pendingRequest.collectAsStateWithLifecycle()
+    val liveSnapshot by LyraLiveService.snapshot.collectAsStateWithLifecycle()
+    val themeMode = prefs?.themeMode ?: ThemeMode.DARK
+    val isLiveActive = liveSnapshot.state in setOf(
+        LiveVoiceState.CONNECTING,
+        LiveVoiceState.LISTENING,
+        LiveVoiceState.THINKING,
+        LiveVoiceState.SPEAKING
+    )
+
+    val factory = remember(container) {
+        object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                return when {
+                    modelClass.isAssignableFrom(OnboardingViewModel::class.java) ->
+                        OnboardingViewModel(
+                            container.prefsRepo,
+                            container.apiKeyStore,
+                            container.llmProvider,
+                            container.shizukuBridge,
+                            container.termuxBridge
+                        ) as T
+                    modelClass.isAssignableFrom(HomeViewModel::class.java) ->
+                        HomeViewModel(
+                            container.prefsRepo,
+                            container.memoryStore,
+                            container.apiKeyStore,
+                            container.taskDispatcher
+                        ) as T
+                    modelClass.isAssignableFrom(ChatViewModel::class.java) ->
+                        ChatViewModel(
+                            container.chatRepo,
+                            container.memoryStore,
+                            container.prefsRepo,
+                            container.apiKeyStore,
+                            container.llmRouter
+                        ) as T
+                    modelClass.isAssignableFrom(YaadeinViewModel::class.java) ->
+                        YaadeinViewModel(
+                            container.memoryStore,
+                            container.routineStore,
+                            container.prefsRepo,
+                            container.taskDispatcher
+                        ) as T
+                    modelClass.isAssignableFrom(SettingsViewModel::class.java) ->
+                        SettingsViewModel(
+                            container.prefsRepo,
+                            container.apiKeyStore,
+                            container.chatRepo,
+                            container.llmRouter,
+                            container.wakeWordEngine
+                        ) as T
+                    modelClass.isAssignableFrom(TerminalViewModel::class.java) ->
+                        TerminalViewModel(container.termuxBridge, container.database.lyraDao(), container.safetyGate) as T
+                    else -> error("Unknown ViewModel class: ${modelClass.name}")
+                }
+            }
+        }
+    }
+
+    val onboardingVm: OnboardingViewModel = viewModel(factory = factory)
+    val homeVm: HomeViewModel = viewModel(factory = factory)
+    val chatVm: ChatViewModel = viewModel(factory = factory)
+    val yaadeinVm: YaadeinViewModel = viewModel(factory = factory)
+    val settingsVm: SettingsViewModel = viewModel(factory = factory)
+    val terminalVm: TerminalViewModel = viewModel(factory = factory)
+
+    LyraTheme(themeMode = themeMode) {
+        val navController = rememberNavController()
+        val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+        val scope = rememberCoroutineScope()
+        val context = LocalContext.current
+        val backStackEntry by navController.currentBackStackEntryAsState()
+        val currentRoute = backStackEntry?.destination?.route
+
+        val showMainChrome = currentRoute in setOf(
+            LyraRoute.HOME.route,
+            LyraRoute.SCAN.route,
+            LyraRoute.YAADEIN.route,
+            LyraRoute.CHAT.route
+        )
+
+        val density = LocalDensity.current
+        val isKeyboardOpen = WindowInsets.ime.getBottom(density) > 0
+
+        BackHandler(enabled = drawerState.isOpen) {
+            scope.launch { drawerState.close() }
+        }
+
+        val navigateTopLevel: (LyraRoute) -> Unit = { target ->
+            navController.navigate(target.route) {
+                popUpTo(LyraRoute.HOME.route) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+        }
+
+        ModalNavigationDrawer(
+            drawerState = drawerState,
+            gesturesEnabled = showMainChrome || currentRoute == LyraRoute.TERMINAL.route || currentRoute == LyraRoute.CODING.route,
+            drawerContent = {
+                ModalDrawerSheet(drawerContainerColor = Color.Transparent) {
+                    LyraDrawerContent(
+                        userName = prefs?.userName.orEmpty(),
+                        currentRoute = currentRoute,
+                        onNavigate = { route ->
+                            if (route in setOf(
+                                    LyraRoute.VOICE_ENGINE,
+                                    LyraRoute.ACTION_LOG,
+                                    LyraRoute.TERMINAL,
+                                    LyraRoute.CALLING,
+                                    LyraRoute.JOURNAL,
+                                    LyraRoute.BROWSER,
+                                    LyraRoute.NOTIFICATIONS,
+                                    LyraRoute.TOUCH_GUARD,
+                                    LyraRoute.ACCESSIBILITY_SETUP,
+                                    LyraRoute.TYPING_SETTINGS,
+                                    LyraRoute.AGENTIC_MODE,
+                                    LyraRoute.CODING,
+                                    LyraRoute.SETTINGS
+                                )
+                            ) {
+                                navController.navigate(route.route) { launchSingleTop = true }
+                            } else {
+                                navigateTopLevel(route)
+                            }
+                        },
+                        onClose = { scope.launch { drawerState.close() } }
+                    )
+                }
+            }
+        ) {
+            LyraBackground {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Scaffold(
+                        containerColor = Color.Transparent,
+                        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                        bottomBar = {
+                            if (showMainChrome && !isKeyboardOpen) {
+                                LyraBottomBar(
+                                    currentRoute = currentRoute,
+                                    isLiveVoiceActive = isLiveActive,
+                                    onNavigate = navigateTopLevel,
+                                    onCenterOrbClick = {
+                                        if (isLiveActive) {
+                                            LyraLiveService.sendAction(context, LyraLiveService.ACTION_STOP)
+                                        } else {
+                                            navController.navigate(LyraRoute.CALLING.route) { launchSingleTop = true }
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    ) { innerPadding ->
+                        val mainTabOrder = remember {
+                            listOf(
+                                LyraRoute.HOME,
+                                LyraRoute.SCAN,
+                                LyraRoute.YAADEIN,
+                                LyraRoute.CHAT
+                            )
+                        }
+                        val edgeIgnorePx = with(density) { 56.dp.toPx() }
+                        val swipeThresholdPx = with(density) { 72.dp.toPx() }
+                        val swipeModifier = if (showMainChrome && !isKeyboardOpen) {
+                            Modifier.pointerInput(currentRoute, edgeIgnorePx, swipeThresholdPx) {
+                                var totalDragX = 0f
+                                var ignoreForDrawer = false
+                                detectHorizontalDragGestures(
+                                    onDragStart = { startOffset ->
+                                        totalDragX = 0f
+                                        ignoreForDrawer = startOffset.x < edgeIgnorePx && currentRoute == LyraRoute.HOME.route
+                                    },
+                                    onDragEnd = {
+                                        if (!ignoreForDrawer) {
+                                            val idx = mainTabOrder.indexOfFirst { it.route == currentRoute }
+                                            if (idx >= 0) {
+                                                if (totalDragX < -swipeThresholdPx && idx < mainTabOrder.lastIndex) {
+                                                    navigateTopLevel(mainTabOrder[idx + 1])
+                                                } else if (totalDragX > swipeThresholdPx && idx > 0) {
+                                                    navigateTopLevel(mainTabOrder[idx - 1])
+                                                }
+                                            }
+                                        }
+                                        totalDragX = 0f
+                                        ignoreForDrawer = false
+                                    },
+                                    onDragCancel = {
+                                        totalDragX = 0f
+                                        ignoreForDrawer = false
+                                    },
+                                    onHorizontalDrag = { _, dragAmount ->
+                                        if (!ignoreForDrawer) totalDragX += dragAmount
+                                    }
+                                )
+                            }
+                        } else Modifier
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding)
+                                .then(
+                                    if (currentRoute != LyraRoute.SPLASH.route && currentRoute != LyraRoute.ONBOARDING.route) {
+                                        Modifier.windowInsetsPadding(WindowInsets.statusBars)
+                                    } else Modifier
+                                )
+                                .then(swipeModifier)
+                        ) {
+                            NavHost(
+                                navController = navController,
+                                startDestination = LyraRoute.SPLASH.route,
+                                enterTransition = {
+                                    val fromIdx = mainTabOrder.indexOfFirst { it.route == initialState.destination.route }
+                                    val toIdx = mainTabOrder.indexOfFirst { it.route == targetState.destination.route }
+                                    val dir = if (fromIdx >= 0 && toIdx >= 0 && toIdx < fromIdx) {
+                                        AnimatedContentTransitionScope.SlideDirection.Right
+                                    } else {
+                                        AnimatedContentTransitionScope.SlideDirection.Left
+                                    }
+                                    fadeIn(animationSpec = tween(200)) +
+                                        slideIntoContainer(dir, animationSpec = tween(240)) { it / 6 }
+                                },
+                                exitTransition = {
+                                    val fromIdx = mainTabOrder.indexOfFirst { it.route == initialState.destination.route }
+                                    val toIdx = mainTabOrder.indexOfFirst { it.route == targetState.destination.route }
+                                    val dir = if (fromIdx >= 0 && toIdx >= 0 && toIdx < fromIdx) {
+                                        AnimatedContentTransitionScope.SlideDirection.Right
+                                    } else {
+                                        AnimatedContentTransitionScope.SlideDirection.Left
+                                    }
+                                    fadeOut(animationSpec = tween(160)) +
+                                        slideOutOfContainer(dir, animationSpec = tween(200)) { it / 10 }
+                                },
+                                popEnterTransition = {
+                                    fadeIn(animationSpec = tween(200)) +
+                                        slideIntoContainer(
+                                            AnimatedContentTransitionScope.SlideDirection.Right,
+                                            animationSpec = tween(240)
+                                        ) { it / 6 }
+                                },
+                                popExitTransition = {
+                                    fadeOut(animationSpec = tween(160)) +
+                                        slideOutOfContainer(
+                                            AnimatedContentTransitionScope.SlideDirection.Right,
+                                            animationSpec = tween(200)
+                                        ) { it / 6 }
+                                }
+                            ) {
+                                composable(LyraRoute.SPLASH.route) {
+                                    SplashScreen(
+                                        onFinish = {
+                                            scope.launch {
+                                                val snapshot = prefs ?: container.prefsRepo.getSnapshot()
+                                                val next = if (snapshot.onboardingCompleted) {
+                                                    LyraRoute.HOME.route
+                                                } else {
+                                                    LyraRoute.ONBOARDING.route
+                                                }
+                                                navController.navigate(next) {
+                                                    popUpTo(LyraRoute.SPLASH.route) { inclusive = true }
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+
+                                composable(LyraRoute.ONBOARDING.route) {
+                                    OnboardingScreen(
+                                        viewModel = onboardingVm,
+                                        onFinished = {
+                                            navController.navigate(LyraRoute.HOME.route) {
+                                                popUpTo(LyraRoute.ONBOARDING.route) { inclusive = true }
+                                            }
+                                        }
+                                    )
+                                }
+
+                                composable(LyraRoute.HOME.route) {
+                                    HomeScreen(
+                                        viewModel = homeVm,
+                                        onOpenMenu = { scope.launch { drawerState.open() } },
+                                        onOpenChatWithPrompt = { prompt ->
+                                            navigateTopLevel(LyraRoute.CHAT)
+                                            if (prompt.isNotBlank()) chatVm.sendPrompt(prompt)
+                                        },
+                                        onOpenChatWithAttachment = { uri ->
+                                            chatVm.attachUri(context, uri)
+                                            navigateTopLevel(LyraRoute.CHAT)
+                                        },
+                                        onOpenVoiceEngine = {
+                                            navController.navigate(LyraRoute.VOICE_ENGINE.route) { launchSingleTop = true }
+                                        },
+                                        onOpenCalling = {
+                                            navController.navigate(LyraRoute.CALLING.route) { launchSingleTop = true }
+                                        },
+                                        onOpenJournal = {
+                                            navController.navigate(LyraRoute.JOURNAL.route) { launchSingleTop = true }
+                                        },
+                                        onOpenNotifications = {
+                                            navController.navigate(LyraRoute.NOTIFICATIONS.route) { launchSingleTop = true }
+                                        },
+                                        onPlayMusic = { query ->
+                                            scope.launch {
+                                                PlayMusicTool(container.prefsRepo).execute(context, mapOf("query" to query))
+                                            }
+                                        }
+                                    )
+                                }
+
+                                composable(LyraRoute.SCAN.route) {
+                                    ScanScreen(
+                                        geminiClient = container.llmRouter.geminiClient,
+                                        apiKeyStore = container.apiKeyStore,
+                                        prefsRepo = container.prefsRepo,
+                                        onOpenMenu = { scope.launch { drawerState.open() } }
+                                    )
+                                }
+
+                                composable(LyraRoute.CALLING.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        CallingScreen(
+                                            settingsViewModel = settingsVm,
+                                            onBack = { navController.popBackStack() },
+                                            onOpenVoiceEngine = {
+                                                navController.navigate(LyraRoute.VOICE_ENGINE.route) { launchSingleTop = true }
+                                            }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.YAADEIN.route) {
+                                    YaadeinScreen(
+                                        viewModel = yaadeinVm,
+                                        onOpenMenu = { scope.launch { drawerState.open() } },
+                                        onOpenNotifications = {
+                                            navController.navigate(LyraRoute.NOTIFICATIONS.route) { launchSingleTop = true }
+                                        },
+                                        onRoutineDispatched = {
+                                            navigateTopLevel(LyraRoute.HOME)
+                                        }
+                                    )
+                                }
+
+                                composable(LyraRoute.CHAT.route) {
+                                    ChatScreen(
+                                        viewModel = chatVm,
+                                        onOpenMenu = { scope.launch { drawerState.open() } },
+                                        onOpenVoiceEngine = {
+                                            navController.navigate(LyraRoute.VOICE_ENGINE.route) { launchSingleTop = true }
+                                        }
+                                    )
+                                }
+
+                                composable(LyraRoute.JOURNAL.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        JournalScreen(
+                                            journalStore = container.journalStore,
+                                            prefsRepo = container.prefsRepo,
+                                            onBack = { navController.popBackStack() }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.BROWSER.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        BrowserScreen(
+                                            onOpenMenu = { scope.launch { drawerState.open() } },
+                                            onBack = { navController.popBackStack() }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.NOTIFICATIONS.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        NotificationsScreen(
+                                            notificationsStore = container.notificationsStore,
+                                            onBack = { navController.popBackStack() }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.TOUCH_GUARD.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        TouchGuardScreen(
+                                            dao = container.database.lyraDao(),
+                                            onBack = { navController.popBackStack() }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.TERMINAL.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        TerminalScreen(
+                                            viewModel = terminalVm,
+                                            onOpenMenu = { scope.launch { drawerState.open() } }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.SETTINGS.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        SettingsScreen(
+                                            viewModel = settingsVm,
+                                            onOpenMenu = { scope.launch { drawerState.open() } },
+                                            onOpenVoiceEngine = {
+                                                navController.navigate(LyraRoute.VOICE_ENGINE.route) { launchSingleTop = true }
+                                            },
+                                            onOpenActionLog = {
+                                                navController.navigate(LyraRoute.ACTION_LOG.route) { launchSingleTop = true }
+                                            },
+                                            onOpenTerminal = {
+                                                navController.navigate(LyraRoute.TERMINAL.route) { launchSingleTop = true }
+                                            },
+                                            onOpenTouchGuard = {
+                                                navController.navigate(LyraRoute.TOUCH_GUARD.route) { launchSingleTop = true }
+                                            },
+                                            onOpenTyping = {
+                                                navController.navigate(LyraRoute.TYPING_SETTINGS.route) { launchSingleTop = true }
+                                            },
+                                            onOpenAgenticMode = {
+                                                navController.navigate(LyraRoute.AGENTIC_MODE.route) { launchSingleTop = true }
+                                            },
+                                            onOpenAccessibilitySetup = {
+                                                navController.navigate(LyraRoute.ACCESSIBILITY_SETUP.route) { launchSingleTop = true }
+                                            },
+                                            onReopenOnboarding = {
+                                                navController.navigate(LyraRoute.ONBOARDING.route) {
+                                                    popUpTo(LyraRoute.HOME.route) { inclusive = true }
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.VOICE_ENGINE.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        VoiceEngineScreen(
+                                            viewModel = settingsVm,
+                                            onBack = { navController.popBackStack() },
+                                            onOpenAgenticMode = {
+                                                navController.navigate(LyraRoute.AGENTIC_MODE.route) { launchSingleTop = true }
+                                            }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.ACTION_LOG.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        ActionLogScreen(
+                                            safetyGate = container.safetyGate,
+                                            onBack = { navController.popBackStack() }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.ACCESSIBILITY_SETUP.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        AccessibilitySetupScreen(
+                                            router = container.screenControllerRouter,
+                                            onBack = { navController.popBackStack() }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.TYPING_SETTINGS.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        TypingSettingsScreen(
+                                            viewModel = settingsVm,
+                                            onBack = { navController.popBackStack() }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.AGENTIC_MODE.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        AgenticModeScreen(
+                                            agenticRunner = container.agenticRunner,
+                                            onOpenAccessibilitySetup = {
+                                                navController.navigate(LyraRoute.ACCESSIBILITY_SETUP.route) { launchSingleTop = true }
+                                            },
+                                            onBack = { navController.popBackStack() }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.CODING.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        CodingScreen(
+                                            codingAssistant = container.codingAssistant,
+                                            termuxBridge = container.termuxBridge,
+                                            prefsRepo = container.prefsRepo,
+                                            onOpenMenu = { scope.launch { drawerState.open() } },
+                                            onOpenTerminal = {
+                                                navController.navigate(LyraRoute.TERMINAL.route) { launchSingleTop = true }
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // In-app Compose rainbow glow fallback when overlay permission is missing
+                    var canOverlay by remember {
+                        mutableStateOf(
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                Settings.canDrawOverlays(context)
+                            } else true
+                        )
+                    }
+                    LifecycleResumeEffect(Unit) {
+                        canOverlay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            Settings.canDrawOverlays(context)
+                        } else true
+                        onPauseOrDispose {}
+                    }
+                    if (!canOverlay) {
+                        RainbowGlowBorderOverlay(
+                            state = liveSnapshot.state,
+                            amplitude = liveSnapshot.amplitude,
+                            muted = liveSnapshot.muted
+                        )
+                    }
+
+                    // Global SafetyGate Approve / Cancel banner overlay
+                    val pending = safetyRequest
+                    if (pending != null) {
+                        SafetyApprovalBanner(
+                            request = pending,
+                            onApprove = { container.safetyGate.approveCurrent() },
+                            onCancel = { container.safetyGate.cancelCurrent() },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .windowInsetsPadding(WindowInsets.navigationBars)
+                                .padding(bottom = if (showMainChrome) 76.dp else 12.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

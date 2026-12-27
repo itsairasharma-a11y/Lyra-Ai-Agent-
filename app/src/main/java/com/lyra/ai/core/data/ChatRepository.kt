@@ -1,0 +1,266 @@
+package com.lyra.ai.core.data
+
+import com.lyra.ai.core.data.db.ChatMessageEntity
+import com.lyra.ai.core.data.db.ChatSessionEntity
+import com.lyra.ai.core.data.db.LyraDao
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+class ChatRepository(
+    private val dao: LyraDao,
+    private val memoryStore: MemoryStore,
+    private val routineStore: RoutineStore? = null,
+    private val journalStore: JournalStore? = null
+) {
+    val sessionsFlow: Flow<List<ChatSessionEntity>> = dao.observeSessions()
+
+    fun observeMessages(sessionId: Long): Flow<List<ChatMessageEntity>> =
+        dao.observeMessages(sessionId)
+
+    suspend fun getOrCreateActiveSession(): Long = withContext(Dispatchers.IO) {
+        dao.getLatestSession()?.id ?: dao.insertSession(ChatSessionEntity(title = "Nayi baat"))
+    }
+
+    suspend fun createNewSession(title: String = "Nayi baat"): Long = withContext(Dispatchers.IO) {
+        dao.insertSession(ChatSessionEntity(title = title))
+    }
+
+    suspend fun getMessages(sessionId: Long): List<ChatMessageEntity> =
+        withContext(Dispatchers.IO) { dao.getMessagesForSession(sessionId) }
+
+    suspend fun addMessage(
+        sessionId: Long,
+        role: String,
+        content: String,
+        attachmentName: String? = null,
+        attachmentMime: String? = null,
+        attachmentUri: String? = null,
+        isError: Boolean = false
+    ): Long = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val id = dao.insertMessage(
+            ChatMessageEntity(
+                sessionId = sessionId,
+                role = role,
+                content = content,
+                attachmentName = attachmentName,
+                attachmentMime = attachmentMime,
+                attachmentUri = attachmentUri,
+                isError = isError,
+                timestamp = now
+            )
+        )
+        dao.touchSession(sessionId, now)
+        id
+    }
+
+    suspend fun updateSessionTitleIfFirst(sessionId: Long, firstUserText: String) =
+        withContext(Dispatchers.IO) {
+            val snippet = firstUserText.trim().replace("\n", " ").take(38)
+            if (snippet.isNotEmpty()) {
+                dao.updateSessionMeta(sessionId, snippet, System.currentTimeMillis())
+            }
+        }
+
+    suspend fun updateMessage(messageId: Long, content: String, isError: Boolean = false) =
+        withContext(Dispatchers.IO) {
+            dao.updateMessageContent(messageId, content, isError)
+        }
+
+    suspend fun clearSession(sessionId: Long) = withContext(Dispatchers.IO) {
+        dao.clearMessagesInSession(sessionId)
+        dao.updateSessionMeta(sessionId, "Nayi baat", System.currentTimeMillis())
+    }
+
+    suspend fun deleteSession(sessionId: Long) = withContext(Dispatchers.IO) {
+        dao.deleteSession(sessionId)
+    }
+
+    suspend fun exportBackupJson(): String = withContext(Dispatchers.IO) {
+        val root = JSONObject()
+        root.put("format", "lyra_ai_backup")
+        root.put("version", 2)
+        root.put("exportedAt", System.currentTimeMillis())
+
+        val sessionsArr = JSONArray()
+        val sessions = dao.getAllSessions()
+        val allMessages = dao.getAllMessages().groupBy { it.sessionId }
+        for (session in sessions) {
+            val sObj = JSONObject().apply {
+                put("title", session.title)
+                put("createdAt", session.createdAt)
+                put("updatedAt", session.updatedAt)
+            }
+            val mArr = JSONArray()
+            for (msg in allMessages[session.id].orEmpty()) {
+                mArr.put(
+                    JSONObject().apply {
+                        put("role", msg.role)
+                        put("content", msg.content)
+                        put("attachmentName", msg.attachmentName ?: JSONObject.NULL)
+                        put("attachmentMime", msg.attachmentMime ?: JSONObject.NULL)
+                        put("isError", msg.isError)
+                        put("timestamp", msg.timestamp)
+                    }
+                )
+            }
+            sObj.put("messages", mArr)
+            sessionsArr.put(sObj)
+        }
+        root.put("sessions", sessionsArr)
+
+        val memArr = JSONArray()
+        for (mem in memoryStore.getAllDecrypted()) {
+            memArr.put(
+                JSONObject().apply {
+                    put("category", mem.category.name)
+                    put("content", mem.content)
+                    put("createdAt", mem.createdAt)
+                    put("updatedAt", mem.updatedAt)
+                }
+            )
+        }
+        root.put("memories", memArr)
+
+        val routinesArr = JSONArray()
+        routineStore?.getAllDecrypted()?.forEach { routine ->
+            routinesArr.put(
+                JSONObject().apply {
+                    put("title", routine.title)
+                    put("steps", JSONArray().apply { routine.steps.forEach { put(it) } })
+                    put("createdAt", routine.createdAt)
+                    put("lastRunAt", routine.lastRunAt)
+                }
+            )
+        }
+        root.put("routines", routinesArr)
+
+        val journalArr = JSONArray()
+        journalStore?.getAllDecrypted()?.forEach { entry ->
+            journalArr.put(
+                JSONObject().apply {
+                    put("dateKey", entry.dateKey)
+                    put("content", entry.content)
+                    put("source", entry.source)
+                    put("timestamp", entry.timestamp)
+                }
+            )
+        }
+        root.put("journal", journalArr)
+
+        root.toString(2)
+    }
+
+    suspend fun importBackupJson(jsonText: String): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        val root = JSONObject(jsonText)
+        val sessionsArr = root.optJSONArray("sessions") ?: JSONArray()
+        var importedMessages = 0
+
+        if (sessionsArr.length() > 0) {
+            dao.deleteAllSessions()
+            for (i in 0 until sessionsArr.length()) {
+                val sObj = sessionsArr.getJSONObject(i)
+                val newSessionId = dao.insertSession(
+                    ChatSessionEntity(
+                        title = sObj.optString("title", "Imported chat"),
+                        createdAt = sObj.optLong("createdAt", System.currentTimeMillis()),
+                        updatedAt = sObj.optLong("updatedAt", System.currentTimeMillis())
+                    )
+                )
+                val mArr = sObj.optJSONArray("messages") ?: JSONArray()
+                for (j in 0 until mArr.length()) {
+                    val mObj = mArr.getJSONObject(j)
+                    dao.insertMessage(
+                        ChatMessageEntity(
+                            sessionId = newSessionId,
+                            role = mObj.optString("role", "user"),
+                            content = mObj.optString("content", ""),
+                            attachmentName = mObj.optString("attachmentName").takeIf { it.isNotBlank() && it != "null" },
+                            attachmentMime = mObj.optString("attachmentMime").takeIf { it.isNotBlank() && it != "null" },
+                            isError = mObj.optBoolean("isError", false),
+                            timestamp = mObj.optLong("timestamp", System.currentTimeMillis())
+                        )
+                    )
+                    importedMessages++
+                }
+            }
+        }
+
+        val memArr = root.optJSONArray("memories") ?: JSONArray()
+        val importedMemories = mutableListOf<MemoryItem>()
+        for (i in 0 until memArr.length()) {
+            val mObj = memArr.getJSONObject(i)
+            val content = mObj.optString("content", "").trim()
+            if (content.isNotEmpty()) {
+                val catName = mObj.optString("category", MemoryCategory.FACT.name)
+                importedMemories.add(
+                    MemoryItem(
+                        id = 0,
+                        category = MemoryCategory.entries.firstOrNull { it.name == catName } ?: MemoryCategory.FACT,
+                        content = content,
+                        createdAt = mObj.optLong("createdAt", System.currentTimeMillis()),
+                        updatedAt = mObj.optLong("updatedAt", System.currentTimeMillis())
+                    )
+                )
+            }
+        }
+        if (importedMemories.isNotEmpty()) {
+            memoryStore.replaceAllFromBackup(importedMemories)
+        }
+
+        val routinesArr = root.optJSONArray("routines") ?: JSONArray()
+        if (routineStore != null && routinesArr.length() > 0) {
+            val list = mutableListOf<SavedRoutineItem>()
+            for (i in 0 until routinesArr.length()) {
+                val rObj = routinesArr.getJSONObject(i)
+                val title = rObj.optString("title", "").trim()
+                val stepsArr = rObj.optJSONArray("steps") ?: JSONArray()
+                val steps = buildList {
+                    for (j in 0 until stepsArr.length()) {
+                        val s = stepsArr.optString(j, "").trim()
+                        if (s.isNotEmpty()) add(s)
+                    }
+                }
+                if (title.isNotEmpty() && steps.isNotEmpty()) {
+                    list.add(
+                        SavedRoutineItem(
+                            id = 0,
+                            title = title,
+                            steps = steps,
+                            stepCount = steps.size,
+                            createdAt = rObj.optLong("createdAt", System.currentTimeMillis()),
+                            lastRunAt = rObj.optLong("lastRunAt", 0L)
+                        )
+                    )
+                }
+            }
+            if (list.isNotEmpty()) routineStore.replaceAllFromBackup(list)
+        }
+
+        val journalArr = root.optJSONArray("journal") ?: JSONArray()
+        if (journalStore != null && journalArr.length() > 0) {
+            val list = mutableListOf<JournalItem>()
+            for (i in 0 until journalArr.length()) {
+                val jObj = journalArr.getJSONObject(i)
+                val content = jObj.optString("content", "").trim()
+                if (content.isNotEmpty()) {
+                    list.add(
+                        JournalItem(
+                            id = 0,
+                            dateKey = jObj.optString("dateKey", JournalStore.todayKey()),
+                            content = content,
+                            source = jObj.optString("source", "TEXT"),
+                            timestamp = jObj.optLong("timestamp", System.currentTimeMillis())
+                        )
+                    )
+                }
+            }
+            if (list.isNotEmpty()) journalStore.replaceAllFromBackup(list)
+        }
+
+        importedMessages to importedMemories.size
+    }
+}

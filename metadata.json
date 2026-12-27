@@ -1,0 +1,6 @@
+{
+  "name": "LYRA AI",
+  "description": "Native Android AI assistant with neumorphic design, onboarding, Gemini streaming chat, and encrypted memory vault.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

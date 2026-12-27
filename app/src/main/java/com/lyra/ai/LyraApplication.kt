@@ -1,0 +1,174 @@
+package com.lyra.ai
+
+import android.app.Application
+import com.lyra.ai.core.accessibility.ScreenControllerRouter
+import com.lyra.ai.core.agentic.AgenticRunner
+import com.lyra.ai.core.coding.CodingAssistant
+import com.lyra.ai.core.data.ChatRepository
+import com.lyra.ai.core.data.JournalStore
+import com.lyra.ai.core.data.MemoryStore
+import com.lyra.ai.core.data.NotificationsStore
+import com.lyra.ai.core.data.PreferencesRepository
+import com.lyra.ai.core.data.RoutineStore
+import com.lyra.ai.core.data.db.LyraDatabase
+import com.lyra.ai.core.llm.GeminiClient
+import com.lyra.ai.core.llm.LlmProvider
+import com.lyra.ai.core.llm.LlmRouter
+import com.lyra.ai.core.security.ApiKeyStore
+import com.lyra.ai.core.shizuku.ShizukuBridge
+import com.lyra.ai.core.termux.TermuxBridge
+import com.lyra.ai.core.tools.AgentOrchestrator
+import com.lyra.ai.core.tools.SafetyGate
+import com.lyra.ai.core.tools.TaskDispatcher
+import com.lyra.ai.core.tools.TaskPlanner
+import com.lyra.ai.core.tools.ToolRegistry
+import com.lyra.ai.core.tools.impl.AgenticTaskTool
+import com.lyra.ai.core.tools.impl.CallPhoneTool
+import com.lyra.ai.core.tools.impl.CodingAssistantTool
+import com.lyra.ai.core.tools.impl.DraftEmailTool
+import com.lyra.ai.core.tools.impl.DraftSmsTool
+import com.lyra.ai.core.tools.impl.ForgetFactTool
+import com.lyra.ai.core.tools.impl.GetDeviceStatusTool
+import com.lyra.ai.core.tools.impl.JournalAddTool
+import com.lyra.ai.core.tools.impl.JournalReadTool
+import com.lyra.ai.core.tools.impl.ListMemoriesTool
+import com.lyra.ai.core.tools.impl.MediaControlTool
+import com.lyra.ai.core.tools.impl.OpenAppTool
+import com.lyra.ai.core.tools.impl.OpenUrlTool
+import com.lyra.ai.core.tools.impl.PlayMusicTool
+import com.lyra.ai.core.tools.impl.PressKeyTool
+import com.lyra.ai.core.tools.impl.ReadPageTool
+import com.lyra.ai.core.tools.impl.ReadScreenTool
+import com.lyra.ai.core.tools.impl.RememberFactTool
+import com.lyra.ai.core.tools.impl.RunTermuxCommandTool
+import com.lyra.ai.core.tools.impl.ScrollScreenTool
+import com.lyra.ai.core.tools.impl.SearchContactsTool
+import com.lyra.ai.core.tools.impl.SearchWebTool
+import com.lyra.ai.core.tools.impl.SetAlarmTool
+import com.lyra.ai.core.tools.impl.ShizukuShellTool
+import com.lyra.ai.core.tools.impl.SwipeScreenTool
+import com.lyra.ai.core.tools.impl.TapScreenTool
+import com.lyra.ai.core.tools.impl.TouchGuardTool
+import com.lyra.ai.core.tools.impl.TypeTextTool
+import com.lyra.ai.core.tools.impl.buildTermuxApiTools
+import com.lyra.ai.core.wakeword.WakeWordEngine
+import com.lyra.ai.core.wakeword.WakeWordFactory
+
+class AppContainer(application: Application) {
+    val appContext = application
+    val apiKeyStore = ApiKeyStore(application)
+    val prefsRepo = PreferencesRepository(application)
+    val database = LyraDatabase.getInstance(application)
+    val memoryStore = MemoryStore(database.lyraDao(), apiKeyStore)
+    val routineStore = RoutineStore(database.lyraDao(), apiKeyStore)
+    val journalStore = JournalStore(database.lyraDao(), apiKeyStore)
+    val notificationsStore = NotificationsStore(database.lyraDao())
+    val chatRepo = ChatRepository(database.lyraDao(), memoryStore, routineStore, journalStore)
+    val llmRouter = LlmRouter(GeminiClient())
+    val llmProvider: LlmProvider = llmRouter.geminiClient
+
+    // Phase 1B bridges
+    val termuxBridge = TermuxBridge(application, database.lyraDao())
+    val shizukuBridge = ShizukuBridge(application)
+
+    // Phase 2 wake word engine
+    val wakeWordEngine: WakeWordEngine = WakeWordFactory.create(application)
+
+    // Phase 1B & Phase 3 tool engine
+    val safetyGate = SafetyGate(database.lyraDao())
+
+    // Phase 4 screen control & agentic mode
+    val screenControllerRouter = ScreenControllerRouter(prefsRepo, shizukuBridge)
+    val agenticRunner = AgenticRunner(
+        context = application,
+        router = screenControllerRouter,
+        safetyGate = safetyGate,
+        geminiClient = llmRouter.geminiClient,
+        llmRouter = llmRouter,
+        apiKeyStore = apiKeyStore,
+        prefsRepo = prefsRepo,
+        notificationsStore = notificationsStore
+    )
+
+    // Phase 5 coding assistant over Termux
+    val codingAssistant = CodingAssistant(
+        termuxBridge = termuxBridge,
+        safetyGate = safetyGate,
+        geminiClient = llmRouter.geminiClient,
+        llmRouter = llmRouter,
+        apiKeyStore = apiKeyStore,
+        prefsRepo = prefsRepo,
+        notificationsStore = notificationsStore
+    )
+
+    val toolRegistry = ToolRegistry(prefsRepo).apply {
+        register(GetDeviceStatusTool())
+        register(SetAlarmTool())
+        register(SearchContactsTool())
+        register(OpenAppTool())
+        register(DraftSmsTool())
+        register(CallPhoneTool())
+        register(RememberFactTool(memoryStore))
+        register(ForgetFactTool(memoryStore))
+        register(ListMemoriesTool(memoryStore))
+        register(RunTermuxCommandTool(termuxBridge, safetyGate))
+
+        // Phase 3 daily-life, browser, email & Termux:API tools
+        register(PlayMusicTool(prefsRepo))
+        register(MediaControlTool())
+        register(JournalAddTool(journalStore))
+        register(JournalReadTool(journalStore))
+        register(DraftEmailTool())
+        register(TouchGuardTool())
+        register(OpenUrlTool())
+        register(SearchWebTool(llmRouter.geminiClient, apiKeyStore, prefsRepo))
+        register(ReadPageTool())
+        buildTermuxApiTools(termuxBridge).forEach { register(it) }
+
+        // Phase 4 screen reading, touch control, typing & agentic tools
+        register(ReadScreenTool(screenControllerRouter, llmRouter.geminiClient, apiKeyStore, prefsRepo))
+        register(TapScreenTool(screenControllerRouter))
+        register(SwipeScreenTool(screenControllerRouter))
+        register(ScrollScreenTool(screenControllerRouter))
+        register(TypeTextTool(screenControllerRouter, prefsRepo))
+        register(PressKeyTool(screenControllerRouter))
+        register(AgenticTaskTool(agenticRunner))
+
+        // Phase 5 coding assistant tool
+        register(CodingAssistantTool(codingAssistant))
+
+        // Part 0 Shizuku free-form shell tool (off by default in Settings → Advanced)
+        register(ShizukuShellTool(shizukuBridge, prefsRepo, safetyGate))
+    }
+
+    val taskPlanner = TaskPlanner(toolRegistry, llmRouter, prefsRepo, apiKeyStore)
+    val orchestrator = AgentOrchestrator(
+        context = application,
+        toolRegistry = toolRegistry,
+        safetyGate = safetyGate,
+        llmRouter = llmRouter,
+        prefsRepo = prefsRepo,
+        apiKeyStore = apiKeyStore,
+        memoryStore = memoryStore
+    )
+    val taskDispatcher = TaskDispatcher(
+        taskPlanner = taskPlanner,
+        orchestrator = orchestrator,
+        safetyGate = safetyGate,
+        onStopHook = {
+            screenControllerRouter.cancelActiveAction()
+            agenticRunner.stop()
+            codingAssistant.stop()
+        }
+    )
+}
+
+class LyraApplication : Application() {
+    lateinit var container: AppContainer
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        container = AppContainer(this)
+    }
+}

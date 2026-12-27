@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">LYRA AI</string>
+    <string name="lyra_title">LYRA</string>
+    <string name="skip_hindi">Chhodo</string>
+    <string name="touch_light">Roshni ko chhuo</string>
+    <string name="chat_title">Chat</string>
+    <string name="yaadein_title">Yaadein</string>
+    <string name="settings_title">Settings</string>
+    <string name="voice_engine_title">Voice engine</string>
+    <string name="accessibility_service_description">LYRA AI uses Accessibility only when you ask to read the screen, tap, scroll, or type for you. Password fields and secure screens are never read or bypassed.</string>
+</resources>
