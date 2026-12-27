@@ -19,7 +19,8 @@ data class YaadeinUiState(
     val profileItems: List<MemoryItem> = emptyList(),
     val memoryItems: List<MemoryItem> = emptyList(),
     val routines: List<SavedRoutineItem> = emptyList(),
-    val autoRememberAfterChat: Boolean = true
+    val autoRememberAfterChat: Boolean = true,
+    val decryptionFailedCount: Int = 0
 )
 
 class YaadeinViewModel(
@@ -32,13 +33,15 @@ class YaadeinViewModel(
     val uiState: StateFlow<YaadeinUiState> = combine(
         memoryStore.memoriesFlow,
         routineStore.routinesFlow,
-        prefsRepo.prefsFlow
-    ) { all, routines, prefs ->
+        prefsRepo.prefsFlow,
+        memoryStore.decryptionFailedCount
+    ) { all, routines, prefs, failedCount ->
         YaadeinUiState(
             profileItems = all.filter { it.category == MemoryCategory.PROFILE },
             memoryItems = all.filter { it.category != MemoryCategory.PROFILE },
             routines = routines,
-            autoRememberAfterChat = prefs.autoRememberAfterChat
+            autoRememberAfterChat = prefs.autoRememberAfterChat,
+            decryptionFailedCount = failedCount
         )
     }.stateIn(
         scope = viewModelScope,

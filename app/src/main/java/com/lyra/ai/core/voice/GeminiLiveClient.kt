@@ -279,6 +279,31 @@ class GeminiLiveClient(
         ws.send(payload.toString())
     }
 
+    fun sendContextAnnouncement(text: String) {
+        val ws = webSocket ?: return
+        if (!setupComplete.get() || text.isBlank()) return
+        lastActivityMs.set(System.currentTimeMillis())
+        val payload = JSONObject().put(
+            "clientContent",
+            JSONObject()
+                .put(
+                    "turns",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put(
+                                "parts",
+                                JSONArray().put(
+                                    JSONObject().put("text", "[Background task update — briefly inform user in warm Hinglish]: ${text.take(400)}")
+                                )
+                            )
+                    )
+                )
+                .put("turnComplete", true)
+        )
+        runCatching { ws.send(payload.toString()) }
+    }
+
     fun disconnect(reason: String = "Stopped") {
         stopSetupWatchdog()
         stopIdleWatchdog()

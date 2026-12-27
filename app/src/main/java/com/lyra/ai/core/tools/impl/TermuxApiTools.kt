@@ -116,10 +116,11 @@ fun buildTermuxApiTools(bridge: TermuxBridge): List<LyraTool> = listOf(
         val text = args["text"] ?: return@SimpleTermuxApiTool null
         "termux-clipboard-set ${shQuote(text)}"
     },
-    SimpleTermuxApiTool(bridge, "termux_camera_photo", "Capture a camera photo via Termux:API (requires approval).", RiskLevel.SENSITIVE,
+    SimpleTermuxApiTool(bridge, "termux_camera_photo", "Capture a timestamped camera photo inside ~/lyra-workspace/captures/ via Termux:API (requires approval).", RiskLevel.SENSITIVE,
         parameters = listOf(ToolParameter("cameraId", "0 rear, 1 front", required = false))
     ) { args ->
         val camId = if (args["cameraId"]?.trim() == "1") "1" else "0"
-        "termux-camera-photo -c $camId ~/lyra_capture.jpg"
+        val ts = System.currentTimeMillis()
+        "mkdir -p ~/lyra-workspace/captures && termux-camera-photo -c $camId ~/lyra-workspace/captures/lyra_$ts.jpg && echo ~/lyra-workspace/captures/lyra_$ts.jpg"
     }
 )

@@ -98,7 +98,9 @@ class AppContainer(application: Application) {
         llmRouter = llmRouter,
         apiKeyStore = apiKeyStore,
         prefsRepo = prefsRepo,
-        notificationsStore = notificationsStore
+        notificationsStore = notificationsStore,
+        appContext = application,
+        memoryStore = memoryStore
     )
 
     val toolRegistry = ToolRegistry(prefsRepo).apply {

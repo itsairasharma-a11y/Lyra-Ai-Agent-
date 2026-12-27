@@ -129,21 +129,85 @@ class OpenAiCompatClient(
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
 
-        runCatching {
-            okHttpClient.newCall(request).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (resp.code !in 200..299) {
-                    error(parseErrorMessage(resp.code, body))
+        executeChatCompletionWithRetry(request)
+    }
+
+    suspend fun generateWithImage(
+        apiKey: String,
+        modelId: String,
+        jpegBytes: ByteArray,
+        prompt: String,
+        systemInstruction: String = "",
+        jsonMode: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val base = normalizedBaseUrl()
+        val cleanKey = apiKey.trim()
+        val cleanModel = modelId.trim()
+        if (base.isEmpty()) return@withContext Result.failure(IllegalArgumentException("Endpoint URL set karo."))
+        if (cleanKey.isEmpty()) return@withContext Result.failure(IllegalArgumentException("$providerName API key missing hai."))
+        if (cleanModel.isEmpty()) return@withContext Result.failure(IllegalArgumentException("Model ID khaali hai."))
+
+        val b64 = android.util.Base64.encodeToString(jpegBytes, android.util.Base64.NO_WRAP)
+        val userParts = JSONArray()
+            .put(JSONObject().put("type", "text").put("text", prompt))
+            .put(
+                JSONObject()
+                    .put("type", "image_url")
+                    .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$b64"))
+            )
+        val messages = JSONArray().apply {
+            if (systemInstruction.isNotBlank()) {
+                put(JSONObject().put("role", "system").put("content", systemInstruction))
+            }
+            put(JSONObject().put("role", "user").put("content", userParts))
+        }
+        val payload = JSONObject().apply {
+            put("model", cleanModel)
+            put("messages", messages)
+            put("temperature", if (jsonMode) 0.2 else 0.4)
+            if (jsonMode) put("response_format", JSONObject().put("type", "json_object"))
+        }
+        val request = Request.Builder()
+            .url("$base/chat/completions")
+            .addHeader("Authorization", "Bearer $cleanKey")
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+
+        executeChatCompletionWithRetry(request)
+    }
+
+    private suspend fun executeChatCompletionWithRetry(request: Request): Result<String> {
+        var attempt = 0
+        var lastError: Throwable? = null
+        while (attempt < 2) {
+            attempt++
+            try {
+                okHttpClient.newCall(request).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if ((resp.code == 429 || resp.code in 500..599) && attempt < 2) {
+                        delay(900L)
+                        return@use
+                    }
+                    if (resp.code !in 200..299) {
+                        return Result.failure(IllegalStateException(parseErrorMessage(resp.code, body)))
+                    }
+                    val root = JSONObject(body)
+                    val choices = root.optJSONArray("choices") ?: JSONArray()
+                    if (choices.length() == 0) {
+                        return Result.failure(IllegalStateException("Empty response from $providerName."))
+                    }
+                    val text = choices.getJSONObject(0)
+                        .optJSONObject("message")
+                        ?.optString("content", "")
+                        .orEmpty()
+                    return Result.success(text)
                 }
-                val root = JSONObject(body)
-                val choices = root.optJSONArray("choices") ?: JSONArray()
-                if (choices.length() == 0) error("Empty response from $providerName.")
-                choices.getJSONObject(0)
-                    .optJSONObject("message")
-                    ?.optString("content", "")
-                    .orEmpty()
+            } catch (e: Exception) {
+                lastError = e
+                if (attempt < 2) delay(700L)
             }
         }
+        return Result.failure(lastError ?: IllegalStateException("$providerName request fail ho gaya."))
     }
 
     override fun streamChat(

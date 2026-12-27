@@ -1,7 +1,10 @@
 package com.lyra.ai.core.browser
 
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
@@ -14,7 +17,7 @@ data class BrowserState(
 
 /**
  * Shared state bridge between the in-app WebView BrowserScreen and Browser tools
- * (open_url, read_page). No automatic logins or form filling.
+ * (open_url, read_page). Emits openBrowserEvents so tools actually navigate to BrowserScreen.
  */
 object BrowserController {
     private val _state = MutableStateFlow(BrowserState())
@@ -22,6 +25,9 @@ object BrowserController {
 
     private val _pendingUrl = MutableStateFlow<String?>(null)
     val pendingUrl: StateFlow<String?> = _pendingUrl.asStateFlow()
+
+    private val _openBrowserEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val openBrowserEvents: SharedFlow<String> = _openBrowserEvents.asSharedFlow()
 
     fun requestOpenUrl(rawUrl: String): String {
         val clean = rawUrl.trim()
@@ -33,6 +39,7 @@ object BrowserController {
         }
         _pendingUrl.value = normalized
         _state.update { it.copy(currentUrl = normalized) }
+        _openBrowserEvents.tryEmit(normalized)
         return normalized
     }
 

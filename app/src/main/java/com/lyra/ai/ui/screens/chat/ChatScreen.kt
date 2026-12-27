@@ -171,6 +171,32 @@ fun ChatScreen(
                 color = palette.textSecondary,
                 modifier = Modifier.weight(1f)
             )
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(50))
+                    .background(
+                        if (state.agentToolsEnabled) palette.accentStart.copy(alpha = 0.22f)
+                        else palette.cardSurface
+                    )
+                    .border(
+                        1.dp,
+                        if (state.agentToolsEnabled) palette.accentEnd.copy(alpha = 0.65f)
+                        else palette.outline.copy(alpha = 0.4f),
+                        RoundedCornerShape(50)
+                    )
+                    .clickable(onClick = viewModel::toggleAgentTools)
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                    .testTag("chat_agent_tools_chip"),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (state.agentToolsEnabled) "Agent ON" else "Chat Only",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = if (state.agentToolsEnabled) palette.accentEnd else palette.textSecondary
+                )
+            }
             if (!state.hasKey) {
                 Text(
                     text = "Add key",

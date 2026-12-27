@@ -49,7 +49,7 @@ class SearchWebTool(
         if (query.isEmpty()) return ToolResult(false, "Search query khaali hai.")
         val key = apiKeyStore.getGeminiKey().orEmpty()
         if (key.isBlank()) return ToolResult(false, "Gemini API key missing hai.")
-        val model = prefsRepo.getSnapshot().selectedModelId
+        val model = prefsRepo.getSnapshot().modelFor(com.lyra.ai.core.llm.LlmProviderType.GEMINI)
         return geminiClient.searchWithGrounding(key, model, query).fold(
             onSuccess = { text -> ToolResult(true, text.take(180), text) },
             onFailure = { err -> ToolResult(false, err.message ?: "Web search fail hua.") }

@@ -82,6 +82,15 @@ class LyraLiveService : Service() {
                 }
             }
         }
+        serviceScope.launch {
+            app.taskDispatcher.batchCompletionEvents.collect { event ->
+                val state = _snapshot.value.state
+                if (state in setOf(LiveVoiceState.LISTENING, LiveVoiceState.THINKING, LiveVoiceState.SPEAKING)) {
+                    val statusWord = if (event.allOk) "complete" else "kuch issue ke saath update"
+                    activeLiveClient?.sendContextAnnouncement("Task '${event.goal.take(60)}' $statusWord hua: ${event.summary.take(220)}")
+                }
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -126,9 +135,10 @@ class LyraLiveService : Service() {
             ACTION_STOP -> {
                 stopEverything()
                 stopSelf()
+                return START_NOT_STICKY
             }
         }
-        return START_NOT_STICKY
+        return if (_snapshot.value.isServiceRunning) START_STICKY else START_NOT_STICKY
     }
 
     private fun startMicForegroundSafely(state: LiveVoiceState, muted: Boolean): Boolean {

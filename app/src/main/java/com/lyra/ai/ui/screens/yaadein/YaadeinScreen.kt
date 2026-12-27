@@ -127,6 +127,25 @@ fun YaadeinScreen(
                 }
             }
 
+            if (state.decryptionFailedCount > 0) {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(palette.yellowBadge.copy(alpha = 0.16f))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${state.decryptionFailedCount} purani memory decrypt nahi ho paayi (keystore change). Backup restore kar sakte ho.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textPrimary
+                        )
+                    }
+                }
+            }
+
             // "Baat ke baad khud yaad rakhe" toggle
             item {
                 ToggleRow(

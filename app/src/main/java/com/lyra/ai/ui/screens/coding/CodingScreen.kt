@@ -3,6 +3,9 @@ package com.lyra.ai.ui.screens.coding
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -42,6 +45,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -51,6 +55,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -108,6 +113,8 @@ fun CodingScreen(
     var termuxInstalled by remember { mutableStateOf(termuxBridge.isTermuxInstalled()) }
     var hasRunPerm by remember { mutableStateOf(termuxBridge.hasRunCommandPermission()) }
     var copiedNotice by remember { mutableStateOf(false) }
+    var showLocalhostPreview by remember { mutableStateOf(false) }
+    var previewPort by remember { mutableStateOf("8080") }
 
     LifecycleResumeEffect(Unit) {
         termuxInstalled = termuxBridge.isTermuxInstalled()
@@ -253,6 +260,21 @@ fun CodingScreen(
                                     onClick = codingAssistant::openProjectInTermux,
                                     modifier = Modifier.weight(1f),
                                     testTag = "coding_launch_project_termux"
+                                )
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedNeumorphicButton(
+                                    text = "Undo Git",
+                                    enabled = !state.running && state.activeProject.isNotBlank(),
+                                    onClick = codingAssistant::rollbackLastCheckpoint,
+                                    modifier = Modifier.weight(1f),
+                                    testTag = "coding_git_undo_button"
+                                )
+                                OutlinedNeumorphicButton(
+                                    text = "Preview localhost",
+                                    onClick = { showLocalhostPreview = true },
+                                    modifier = Modifier.weight(1f),
+                                    testTag = "coding_preview_localhost_button"
                                 )
                             }
                         }
@@ -643,5 +665,75 @@ fun CodingScreen(
             }
             item { Spacer(modifier = Modifier.height(16.dp)) }
         }
+    }
+
+    if (showLocalhostPreview) {
+        val cleanPort = previewPort.filter { it.isDigit() }.ifBlank { "8080" }.take(5)
+        val previewUrl = "http://127.0.0.1:$cleanPort/"
+        var loadedUrl by remember(showLocalhostPreview) { mutableStateOf(previewUrl) }
+
+        AlertDialog(
+            onDismissRequest = { showLocalhostPreview = false },
+            containerColor = palette.cardSurface,
+            title = { Text("Termux Localhost Preview", color = palette.textPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = previewPort,
+                            onValueChange = { previewPort = it.filter { ch -> ch.isDigit() }.take(5) },
+                            label = { Text("Port") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f).testTag("coding_preview_port_input")
+                        )
+                        TextButton(onClick = { loadedUrl = "http://127.0.0.1:${previewPort.ifBlank { "8080" }}/" }) {
+                            Text("Load", color = palette.accentEnd, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(340.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .border(1.dp, palette.outline.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                    ) {
+                        AndroidView(
+                            factory = { ctx ->
+                                WebView(ctx).apply {
+                                    settings.javaScriptEnabled = true
+                                    settings.domStorageEnabled = true
+                                    settings.allowFileAccess = false
+                                    settings.allowContentAccess = false
+                                    webViewClient = object : WebViewClient() {
+                                        override fun shouldOverrideUrlLoading(
+                                            view: WebView?,
+                                            request: WebResourceRequest?
+                                        ): Boolean {
+                                            val host = request?.url?.host.orEmpty().lowercase()
+                                            return host != "127.0.0.1" && host != "localhost"
+                                        }
+                                    }
+                                    loadUrl(loadedUrl)
+                                }
+                            },
+                            update = { wv ->
+                                if (wv.url != loadedUrl) wv.loadUrl(loadedUrl)
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    Text(
+                        text = "Tip: Termux me server chalao (e.g. python3 -m http.server $cleanPort), phir Load dabao.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showLocalhostPreview = false }) {
+                    Text("Band karo", color = palette.accentEnd, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
     }
 }

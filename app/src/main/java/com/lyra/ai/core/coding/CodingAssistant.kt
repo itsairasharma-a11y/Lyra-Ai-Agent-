@@ -2,6 +2,8 @@ package com.lyra.ai.core.coding
 
 import android.content.Context
 import android.util.Base64
+import com.lyra.ai.core.data.MemoryCategory
+import com.lyra.ai.core.data.MemoryStore
 import com.lyra.ai.core.data.NotificationsStore
 import com.lyra.ai.core.data.PreferencesRepository
 import com.lyra.ai.core.llm.GeminiClient
@@ -66,7 +68,8 @@ data class CodingUiState(
     val envReport: TermuxEnvReport? = null,
     val projectFiles: List<String> = emptyList(),
     val liveInTermux: Boolean = false,
-    val isProbingEnv: Boolean = false
+    val isProbingEnv: Boolean = false,
+    val hasGitCheckpoint: Boolean = false
 )
 
 /**
@@ -83,7 +86,9 @@ class CodingAssistant(
     private val llmRouter: LlmRouter? = null,
     private val apiKeyStore: ApiKeyStore,
     private val prefsRepo: PreferencesRepository,
-    private val notificationsStore: NotificationsStore
+    private val notificationsStore: NotificationsStore,
+    private val appContext: Context? = null,
+    private val memoryStore: MemoryStore? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -154,6 +159,28 @@ class CodingAssistant(
         _state.update { it.copy(activeProject = TermuxCommandGuard.sanitizeProjectName(project)) }
     }
 
+    fun rollbackLastCheckpoint() {
+        val project = _state.value.activeProject.trim()
+        if (project.isEmpty() || _state.value.running) return
+        scope.launch {
+            val workdir = TermuxCommandGuard.projectDir(project)
+            _state.update { it.copy(statusLine = "Git rollback chal raha hai ($project)...") }
+            val cmd = "if [ -d .git ]; then git reset --hard HEAD~1 2>&1 || git checkout -- . 2>&1; else echo 'NO_GIT_REPO'; fi"
+            val res = termuxBridge.run(cmd, workdir = workdir, timeoutMs = 15_000L)
+            val msg = when {
+                res.stdout.contains("NO_GIT_REPO") -> "Is project me abhi koi Git checkpoint nahi hai."
+                res.ok -> "Rollback done: ${res.stdout.trim().take(160)}"
+                else -> "Rollback fail: ${res.stderr.ifBlank { res.message }.take(160)}"
+            }
+            appendRawLive("[GIT] $msg")
+            _state.update { it.copy(statusLine = msg) }
+            if (res.ok) {
+                val files = quickListProjectFiles(workdir)
+                _state.update { it.copy(projectFiles = files) }
+            }
+        }
+    }
+
     fun startTask(
         goal: String,
         projectNameOverride: String? = null,
@@ -185,6 +212,7 @@ class CodingAssistant(
             )
         }
 
+        appContext?.let { CodingAgentService.startOrUpdate(it, "Starting: ${cleanGoal.take(60)}") }
         activeJob = scope.launch {
             val stepRecords = mutableListOf<CodingStepRecord>()
             val trackedFiles = linkedSetOf<String>()
@@ -229,16 +257,23 @@ class CodingAssistant(
                 var consecutiveSameFail = 0
                 var stuckHint = ""
 
+                val lessonsBlock = memoryStore?.buildLessonsContext(cleanGoal, limit = 6).orEmpty()
+                var gitAvailable = envReport.tools["git"] == true
+                var gitInitialized = false
+                var writesSinceCommit = 0
+
                 for (step in 1..MAX_STEPS) {
                     val latestPrefs = prefsRepo.getSnapshot()
                     val autonomousMode = latestPrefs.trustWorkspaceCommands
 
+                    val stepStatus = "Step $step/$MAX_STEPS: ${activeProvider.label} agla step plan kar raha hai..."
                     _state.update {
                         it.copy(
                             currentStep = step,
-                            statusLine = "Step $step/$MAX_STEPS: ${activeProvider.label} agla step plan kar raha hai..."
+                            statusLine = stepStatus
                         )
                     }
+                    appContext?.let { CodingAgentService.startOrUpdate(it, stepStatus) }
 
                     val historyText = if (stepRecords.isEmpty()) {
                         "None yet"
@@ -270,6 +305,11 @@ class CodingAssistant(
                         appendLine()
                         appendLine("Current project files:")
                         appendLine(fileTreeText)
+                        if (lessonsBlock.isNotBlank()) {
+                            appendLine()
+                            appendLine("Past coding lessons (verify before trusting):")
+                            appendLine(lessonsBlock)
+                        }
                         if (stuckHint.isNotBlank()) {
                             appendLine()
                             appendLine(stuckHint)
@@ -345,6 +385,9 @@ class CodingAssistant(
                     val workdir = TermuxCommandGuard.projectDir(projectName)
 
                     if (action == "done") {
+                        if (gitAvailable && writesSinceCommit > 0) {
+                            gitInitialized = createGitCheckpoint(workdir, "LYRA final: ${cleanGoal.take(40)}", gitInitialized)
+                        }
                         val finalSummary = obj.optString("summary", reason)
                             .ifBlank { "Task complete: ~/lyra-workspace/$projectName/" }
                         val doneRec = CodingStepRecord(step, "done", projectName, reason, CodingStepStatus.DONE, stdout = finalSummary)
@@ -451,6 +494,14 @@ class CodingAssistant(
                         return@launch
                     }
 
+                    if (record.status == CodingStepStatus.DONE && record.action in setOf("write_file", "patch_file", "delete_file")) {
+                        writesSinceCommit++
+                        if (gitAvailable && writesSinceCommit >= 2) {
+                            gitInitialized = createGitCheckpoint(workdir, "LYRA step #$step (${record.action})", gitInitialized)
+                            writesSinceCommit = 0
+                        }
+                    }
+
                     // Update stuck-loop detector so the agent pivots instead of repeating the exact failing command.
                     if (record.status == CodingStepStatus.FAILED || record.status == CodingStepStatus.BLOCKED) {
                         val sig = "${record.action}::${record.target.trim()}"
@@ -460,9 +511,13 @@ class CodingAssistant(
                             lastFailSignature = sig
                             consecutiveSameFail = 1
                         }
-                        stuckHint = if (consecutiveSameFail >= 2) {
-                            "CRITICAL SELF-CORRECTION: '${record.target}' failed $consecutiveSameFail times in a row. DO NOT repeat the same command verbatim — diagnose stderr, install missing packages, fix code/path, or pick a working alternative."
-                        } else ""
+                        if (consecutiveSameFail >= 2) {
+                            stuckHint = "CRITICAL SELF-CORRECTION: '${record.target}' failed $consecutiveSameFail times in a row. DO NOT repeat the same command verbatim — diagnose stderr, install missing packages, fix code/path, or pick a working alternative."
+                            val lesson = MemoryStore.sanitizeLesson("Coding failure in $projectName (${record.action}): ${record.stderr.take(120)}")
+                            if (lesson.isNotBlank()) memoryStore?.addMemory(MemoryCategory.LESSON, lesson)
+                        } else {
+                            stuckHint = ""
+                        }
                     } else {
                         lastFailSignature = ""
                         consecutiveSameFail = 0
@@ -633,7 +688,8 @@ class CodingAssistant(
         val qReplace = TermuxCommandGuard.shellQuote(Base64.encodeToString(replaceText.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
 
         val pyScript = "import base64,sys;p=sys.argv[1];f=base64.b64decode(sys.argv[2]).decode();r=base64.b64decode(sys.argv[3]).decode();t=open(p,'r',encoding='utf-8').read();assert f in t,'NOT_FOUND';c=t.count(f);open(p,'w',encoding='utf-8').write(t.replace(f,r,1));print('PATCHED_OK matches='+str(c))"
-        val cmd = "command -v python3 >/dev/null 2>&1 || { echo 'python3 missing — use write_file or pkg install -y python' >&2; exit 127; }; python3 -c ${TermuxCommandGuard.shellQuote(pyScript)} $qPath $qFind $qReplace"
+        val nodeScript = "const fs=require('fs');const[p,fb,rb]=process.argv.slice(1);const f=Buffer.from(fb,'base64').toString('utf8');const r=Buffer.from(rb,'base64').toString('utf8');const t=fs.readFileSync(p,'utf8');if(!t.includes(f)){console.error('NOT_FOUND');process.exit(2);}fs.writeFileSync(p,t.replace(f,r),'utf8');console.log('PATCHED_OK node');"
+        val cmd = "if command -v python3 >/dev/null 2>&1; then python3 -c ${TermuxCommandGuard.shellQuote(pyScript)} $qPath $qFind $qReplace; elif command -v node >/dev/null 2>&1; then node -e ${TermuxCommandGuard.shellQuote(nodeScript)} $qPath $qFind $qReplace; else echo 'python3/node missing — use write_file or pkg install -y python' >&2; exit 127; fi"
 
         val tool = codingTool("patch_file")
         val preview = "patch '$cleanPath' (replace ${findText.length} -> ${replaceText.length} chars)"
@@ -814,7 +870,20 @@ class CodingAssistant(
         appendRawLive(chunk)
     }
 
+    private suspend fun createGitCheckpoint(workdir: String, message: String, alreadyInitialized: Boolean): Boolean {
+        val safeMsg = TermuxCommandGuard.shellQuote(message.replace("\n", " ").take(72))
+        val initPrefix = if (alreadyInitialized) "" else "if [ ! -d .git ]; then git init >/dev/null 2>&1 && git config user.name LYRA && git config user.email lyra@local; fi && "
+        val cmd = "${initPrefix}git add -A && (git diff --cached --quiet || git commit -m $safeMsg >/dev/null 2>&1)"
+        val res = termuxBridge.run(cmd, workdir = workdir, timeoutMs = 15_000L)
+        if (res.ok) {
+            _state.update { it.copy(hasGitCheckpoint = true) }
+            return true
+        }
+        return alreadyInitialized
+    }
+
     private suspend fun failTask(msg: String, records: List<CodingStepRecord>) {
+        appContext?.let { CodingAgentService.stop(it) }
         appendRawLive("[FAILED] $msg")
         _state.update {
             it.copy(
@@ -829,6 +898,7 @@ class CodingAssistant(
     }
 
     private suspend fun finishTask(summary: String, records: List<CodingStepRecord>, ok: Boolean) {
+        appContext?.let { CodingAgentService.stop(it) }
         appendRawLive(if (ok) "[DONE] $summary" else "[STOPPED] $summary")
         _state.update {
             it.copy(
@@ -842,6 +912,7 @@ class CodingAssistant(
     }
 
     fun stop() {
+        appContext?.let { CodingAgentService.stop(it) }
         safetyGate.cancelCurrent()
         activeJob?.cancel()
         activeJob = null

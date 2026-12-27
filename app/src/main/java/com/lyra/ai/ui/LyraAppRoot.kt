@@ -24,6 +24,7 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,6 +45,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.lyra.ai.AppContainer
+import com.lyra.ai.core.browser.BrowserController
 import com.lyra.ai.core.tools.impl.PlayMusicTool
 import com.lyra.ai.core.voice.LiveVoiceState
 import com.lyra.ai.core.voice.LyraLiveService
@@ -121,7 +123,8 @@ fun LyraAppRoot(container: AppContainer) {
                             container.memoryStore,
                             container.prefsRepo,
                             container.apiKeyStore,
-                            container.llmRouter
+                            container.llmRouter,
+                            container.taskDispatcher
                         ) as T
                     modelClass.isAssignableFrom(YaadeinViewModel::class.java) ->
                         YaadeinViewModel(
@@ -160,6 +163,12 @@ fun LyraAppRoot(container: AppContainer) {
         val context = LocalContext.current
         val backStackEntry by navController.currentBackStackEntryAsState()
         val currentRoute = backStackEntry?.destination?.route
+
+        LaunchedEffect(Unit) {
+            BrowserController.openBrowserEvents.collect {
+                navController.navigate(LyraRoute.BROWSER.route) { launchSingleTop = true }
+            }
+        }
 
         val showMainChrome = currentRoute in setOf(
             LyraRoute.HOME.route,

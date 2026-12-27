@@ -7,8 +7,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -32,12 +35,18 @@ data class TaskItemUiState(
     val summary: String = "Waiting..."
 )
 
+data class TaskBatchEvent(
+    val goal: String,
+    val summary: String,
+    val allOk: Boolean
+)
+
 /**
  * Multi-task execution engine:
  * - Runs independent BACKGROUND tasks in parallel
  * - Serializes FOREGROUND_UI tasks with a single Mutex
- * - Honors dependsOn through TaskContext
- * - Isolates failures and supports instant stopAll()
+ * - Honors dependsOn through TaskContext AND skips dependents when a dependency fails
+ * - Emits batchCompletionEvents for Live Voice & Chat feedback loops
  */
 class TaskDispatcher(
     private val taskPlanner: TaskPlanner,
@@ -56,6 +65,9 @@ class TaskDispatcher(
 
     private val _lastGoal = MutableStateFlow("")
     val lastGoal: StateFlow<String> = _lastGoal.asStateFlow()
+
+    private val _batchCompletionEvents = MutableSharedFlow<TaskBatchEvent>(extraBufferCapacity = 8)
+    val batchCompletionEvents: SharedFlow<TaskBatchEvent> = _batchCompletionEvents.asSharedFlow()
 
     private var activeBatchJob: Job? = null
 
@@ -77,6 +89,7 @@ class TaskDispatcher(
         )
 
         activeBatchJob = scope.launch {
+            var completedResults: List<ToolResult> = emptyList()
             try {
                 val planned = taskPlanner.plan(clean)
                 _tasks.value = planned.map {
@@ -94,9 +107,17 @@ class TaskDispatcher(
 
                 planned.forEach { task ->
                     val jobDeferred = async {
-                        // Wait for dependencies
-                        task.dependsOn.forEach { depId ->
-                            deferreds[depId]?.await()
+                        // Wait for dependencies and fail-fast if any dependency failed
+                        val failedDep = task.dependsOn.firstNotNullOfOrNull { depId ->
+                            val depRes = deferreds[depId]?.await()
+                            if (depRes != null && !depRes.ok) depId to depRes.summary else null
+                        }
+                        if (failedDep != null) {
+                            val skipMsg = "Skipped: dependency '${failedDep.first}' fail hua (${failedDep.second.take(80)})"
+                            updateTask(task.id) {
+                                it.copy(status = SubTaskStatus.FAILED, activeTool = null, summary = skipMsg)
+                            }
+                            return@async ToolResult(false, skipMsg)
                         }
                         val depContext = context.snapshotForDependencies(task.dependsOn)
                         runSingleTask(task, depContext, context)
@@ -104,7 +125,10 @@ class TaskDispatcher(
                     deferreds[task.id] = jobDeferred
                 }
 
-                deferreds.values.forEach { it.await() }
+                completedResults = deferreds.values.map { it.await() }
+                val allOk = completedResults.isNotEmpty() && completedResults.all { it.ok }
+                val summary = _tasks.value.joinToString(" | ") { "${it.title}: ${it.summary.take(90)}" }
+                _batchCompletionEvents.tryEmit(TaskBatchEvent(goal = clean, summary = summary, allOk = allOk))
             } catch (_: CancellationException) {
                 _tasks.update { list ->
                     list.map {
@@ -193,6 +217,49 @@ class TaskDispatcher(
         if (!_isRunning.value) {
             _tasks.value = emptyList()
             _lastGoal.value = ""
+        }
+    }
+
+    companion object {
+        /**
+         * Pure-JVM helper determining whether a natural chat prompt asks for an executable phone/Termux/web action.
+         */
+        fun looksLikeActionRequest(text: String): Boolean {
+            val lower = text.trim().lowercase()
+            if (lower.length < 4) return false
+
+            val strongImperatives = listOf(
+                Regex("""\b(set (an? )?(alarm|timer)|alarm laga|timer laga)\b"""),
+                Regex("""\b(call|dial)\s+[a-z0-9+]"""),
+                Regex("""\b(send (an? )?(sms|email|mail)|sms bhej|mail bhej|email bhej)\b"""),
+                Regex("""\b(open|kholo|launch)\s+[a-z0-9]"""),
+                Regex("""\b(turn (on|off)|enable|disable)\s+(torch|flashlight|wifi|bluetooth|touch guard)\b"""),
+                Regex("""\b(play music|gaana bajao|play song|next song|pause music)\b"""),
+                Regex("""\b(remember that|yaad rakh|yaad rakho|save to journal|diary me likh)\b"""),
+                Regex("""\b(run command|execute|pkg install|pip install|npm install|search web|google search)\b"""),
+                Regex("""\b(create app|build app|app banao|website banao|bana do)\b""")
+            )
+            if (strongImperatives.any { it.containsMatchIn(lower) }) return true
+
+            val informationalPrefixes = listOf(
+                "what is ", "what are ", "what's ", "whats ", "who is ", "where is ", "when is ",
+                "why is ", "why does ", "how does ", "how do ", "how to ", "explain ", "define ",
+                "difference between ", "tell me about ", "kya hai", "kaise ", "kyu ", "kyun ",
+                "batao kya", "samjhao "
+            )
+            if (informationalPrefixes.any { lower.startsWith(it) }) return false
+            if (lower.endsWith("?")) {
+                val explicitActionWithQ = Regex("""\b(can you|please|zara)\s+(set|open|call|send|play|run|search|remember)\b""")
+                if (!explicitActionWithQ.containsMatchIn(lower)) return false
+            }
+
+            val patterns = listOf(
+                Regex("""\b(alarm|timer|torch|flashlight|vibrate|volume|battery status|my location)\b"""),
+                Regex("""\b(open|kholo|launch|chala|chalao|run|execute|install|build|banao|fix bug)\b"""),
+                Regex("""\b(termux|shizuku|search web|google search|play music|gaana bajao|pause|next song)\b"""),
+                Regex("""\b(remember|yaad rakh|yaad rakho|touch guard)\b""")
+            )
+            return patterns.any { it.containsMatchIn(lower) }
         }
     }
 }

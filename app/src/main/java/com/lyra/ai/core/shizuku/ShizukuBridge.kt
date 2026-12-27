@@ -149,19 +149,46 @@ class ShizukuBridge(
         return steps.map { (title, cmd) ->
             var (ok, detail) = runFixedCommand(cmd)
             if (!ok && title == "Default Assistant Role") {
-                val fallbackCmd =
-                    "settings put secure assistant \"$assistantComponent\" && " +
-                        "settings put secure voice_interaction_service \"$assistantComponent\" && " +
-                        "settings put secure voice_recognition_service \"$recognitionComponent\""
-                val (fbOk, fbDetail) = runFixedCommand(fallbackCmd)
-                if (fbOk) {
+                // 1. Try without --user 0 flag (some OEM builds reject explicit user flag)
+                val (noUserOk, _) = runFixedCommand("cmd role add-role-holder android.app.role.ASSISTANT $pkg")
+                if (noUserOk) {
                     ok = true
-                    detail = "Done (settings fallback)"
+                    detail = "Done"
                 } else {
-                    detail = "Auto-grant is phone par blocked hai. Special access → Default digital assistant se manually LYRA chuno."
+                    // 2. Apply individual secure settings via Shizuku (avoid failing whole chain on one key)
+                    runFixedCommand("settings put secure assistant \"$assistantComponent\"")
+                    runFixedCommand("settings put secure voice_interaction_service \"$assistantComponent\"")
+                    runFixedCommand("settings put secure voice_recognition_service \"$recognitionComponent\"")
+
+                    // 3. Direct Settings.Secure write using WRITE_SECURE_SETTINGS granted in step 2
+                    runCatching {
+                        android.provider.Settings.Secure.putString(
+                            context.contentResolver, "assistant", assistantComponent
+                        )
+                        android.provider.Settings.Secure.putString(
+                            context.contentResolver, "voice_interaction_service", assistantComponent
+                        )
+                        android.provider.Settings.Secure.putString(
+                            context.contentResolver, "voice_recognition_service", recognitionComponent
+                        )
+                    }
+
+                    // 4. Verify whether Android accepted LYRA as active assistant
+                    val nowAssistant = runCatching {
+                        android.provider.Settings.Secure.getString(context.contentResolver, "assistant")
+                    }.getOrNull().orEmpty()
+                    val nowVoice = runCatching {
+                        android.provider.Settings.Secure.getString(context.contentResolver, "voice_interaction_service")
+                    }.getOrNull().orEmpty()
+                    if (nowAssistant.startsWith("$pkg/") || nowVoice.startsWith("$pkg/")) {
+                        ok = true
+                        detail = "Done (settings applied)"
+                    } else {
+                        detail = "Is phone ka system auto-grant block karta hai. Next page par 'Default digital assistant' tap karke LYRA manually select karo."
+                    }
                 }
-            } else if (!ok && detail.contains("java.lang.")) {
-                detail = "System ne allow nahi kiya. Manually Settings se enable karo."
+            } else if (!ok && (detail.contains("java.lang.") || detail.contains("ExecutionException"))) {
+                detail = "System ne allow nahi kiya. Settings me jakar manually enable karo."
             }
             GrantStepResult(
                 title = title,

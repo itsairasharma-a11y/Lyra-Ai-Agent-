@@ -42,6 +42,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -69,6 +70,7 @@ fun JournalScreen(
     val entries by journalStore.entriesFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val prefs by prefsRepo.prefsFlow.collectAsStateWithLifecycle(initialValue = null)
     val palette = LyraThemeTokens.palette
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var showAddDialog by remember { mutableStateOf(false) }
@@ -165,11 +167,18 @@ fun JournalScreen(
             item {
                 val enabled = prefs?.journalReminderEnabled ?: false
                 ToggleRow(
-                    title = "Daily reminder (${timeInput})",
-                    subtitle = "Default off hai — chaaho to roz yaad dilane ke liye chalu karo",
+                    title = "Daily reminder ($timeInput)",
+                    subtitle = "Default off hai — ON karne par roz notification aayegi",
                     checked = enabled,
                     onCheckedChange = { checked ->
-                        scope.launch { prefsRepo.setJournalReminder(checked, timeInput) }
+                        scope.launch {
+                            prefsRepo.setJournalReminder(checked, timeInput)
+                            if (checked) {
+                                com.lyra.ai.core.journal.JournalReminderScheduler.schedule(context, timeInput)
+                            } else {
+                                com.lyra.ai.core.journal.JournalReminderScheduler.cancel(context)
+                            }
+                        }
                     },
                     icon = Icons.Outlined.NotificationsActive,
                     testTag = "journal_reminder_toggle"

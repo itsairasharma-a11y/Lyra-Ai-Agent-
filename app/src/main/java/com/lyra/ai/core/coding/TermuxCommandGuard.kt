@@ -27,8 +27,16 @@ object TermuxCommandGuard {
             "Workspace ke bahar file modification/deletion blocked hai.",
         Regex(""">{1,2}\s*(/sdcard|/storage|/system|/vendor|/etc|/data/(?!data/com\.termux/files/home/lyra-workspace)|\.\./)""") to
             "Workspace ke bahar redirection write blocked hai.",
+        Regex("""\b(curl|wget)\b[^;&|\n]*(-o|-O|--output)\s*(/sdcard|/storage|/system|/vendor|/etc|/tmp|/data/(?!data/com\.termux/files/home/lyra-workspace)|\.\./)""") to
+            "Workspace ke bahar download output blocked hai.",
         Regex("""\b(curl|wget|fetch)\b[^|\n]*\|\s*(sh|bash|zsh|ash|dash|python|python3|node|perl)\b""") to
             "Downloaded script ko seedha shell me pipe karna blocked hai.",
+        Regex("""\bbase64\b[^|\n]*(-d|--decode)[^|\n]*\|\s*(sh|bash|zsh|ash|dash|python|python3|node|perl)\b""") to
+            "Encoded payload ko seedha shell me pipe karna blocked hai.",
+        Regex("""\b(r['"]{2}m|s['"]{2}u|s['"]{2}udo)\b""") to
+            "Obfuscated command blocked hai.",
+        Regex("""\beval\s+\$\(""") to
+            "Dynamic eval command substitution blocked hai.",
         Regex("""\b(mkfs|fdisk|parted|reboot|poweroff|shutdown)\b""") to
             "Destructive system command blocked hai.",
         Regex(""":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:""") to

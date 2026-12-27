@@ -15,7 +15,7 @@ data class PlannedSubTask(
 )
 
 /**
- * Splits a user request into 1 to 4 JSON sub-tasks with mode (BACKGROUND/FOREGROUND_UI) and dependsOn.
+ * Splits a user request into 1 to 8 JSON sub-tasks with mode (BACKGROUND/FOREGROUND_UI) and dependsOn.
  */
 class TaskPlanner(
     private val toolRegistry: ToolRegistry,
@@ -39,14 +39,15 @@ class TaskPlanner(
 
         val toolList = toolRegistry.describeEnabledToolsForPrompt()
         val systemPrompt = """
-            You are LYRA's TaskPlanner. Split the user's request into 1 to 4 minimal sub-tasks.
+            You are LYRA's TaskPlanner. Split the user's request into 1 to 8 minimal, concrete sub-tasks.
             Return ONLY valid JSON with shape:
             {"tasks":[{"id":"t1","title":"Short label","goal":"Concrete goal","mode":"BACKGROUND","dependsOn":[]}]}
             Rules:
-            - mode is "BACKGROUND" for parallel non-UI work (alarm, contacts, device status, memory, termux) or "FOREGROUND_UI" for launching/opening apps, SMS draft, or calling.
+            - mode is "BACKGROUND" for parallel non-UI work (alarm, contacts, device status, memory, termux, coding, web search) or "FOREGROUND_UI" for launching/opening apps, browser navigation, SMS draft, or calling.
             - Put independent BACKGROUND tasks with empty dependsOn so they run in parallel.
             - Use dependsOn only when a task genuinely needs output of a prior task (e.g. draft SMS needs phone number from search contacts).
-            - Max 4 tasks.
+            - Prefer run_coding_task for building/fixing full software projects in Termux.
+            - Max 8 tasks.
             Available tools:
             $toolList
         """.trimIndent()
@@ -66,16 +67,12 @@ class TaskPlanner(
     }
 
     private fun parsePlanJson(raw: String, fallbackGoal: String): List<PlannedSubTask> {
-        val clean = raw.trim()
-            .removePrefix("```json")
-            .removePrefix("```")
-            .removeSuffix("```")
-            .trim()
+        val clean = AgentOrchestrator.extractJsonSlice(raw) ?: raw.trim()
         val parsed = runCatching {
             val obj = JSONObject(clean)
             val arr = obj.optJSONArray("tasks") ?: JSONArray()
             buildList {
-                for (i in 0 until arr.length().coerceAtMost(4)) {
+                for (i in 0 until arr.length().coerceAtMost(MAX_PLANNED_TASKS)) {
                     val t = arr.getJSONObject(i)
                     val id = t.optString("id", "t${i + 1}").ifBlank { "t${i + 1}" }
                     val title = t.optString("title", "Task ${i + 1}").ifBlank { "Task ${i + 1}" }
@@ -110,5 +107,9 @@ class TaskPlanner(
                 )
             )
         }
+    }
+
+    companion object {
+        const val MAX_PLANNED_TASKS = 8
     }
 }

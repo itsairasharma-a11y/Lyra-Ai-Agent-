@@ -163,6 +163,30 @@ class GeminiClient(
         if (cleanKey.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Gemini API key missing hai."))
         }
+        val firstResult = executeGenerateText(cleanKey, cleanModel, systemInstruction, prompt, jsonMode)
+        if (firstResult.isSuccess) return@withContext firstResult
+
+        val msg = firstResult.exceptionOrNull()?.message.orEmpty()
+        if (!msg.contains("404")) return@withContext firstResult
+
+        // Model retired/unavailable (HTTP 404): discover a live Gemini model and retry once.
+        val fallbackModel = listModels(cleanKey)
+            .getOrNull()
+            ?.firstOrNull { !it.id.equals(cleanModel, ignoreCase = true) }
+            ?.id
+            ?: GEMINI_3_MODELS.firstOrNull { !it.id.equals(cleanModel, ignoreCase = true) }?.id
+            ?: return@withContext firstResult
+
+        executeGenerateText(cleanKey, fallbackModel, systemInstruction, prompt, jsonMode)
+    }
+
+    private suspend fun executeGenerateText(
+        cleanKey: String,
+        cleanModel: String,
+        systemInstruction: String,
+        prompt: String,
+        jsonMode: Boolean
+    ): Result<String> {
         val payload = JSONObject().apply {
             if (systemInstruction.isNotBlank()) {
                 put(
@@ -195,7 +219,7 @@ class GeminiClient(
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
 
-        executeWithBackoff(request) { code, body ->
+        return executeWithBackoff(request) { code, body ->
             if (code !in 200..299) {
                 throw IllegalStateException(parseErrorMessage(code, body))
             }

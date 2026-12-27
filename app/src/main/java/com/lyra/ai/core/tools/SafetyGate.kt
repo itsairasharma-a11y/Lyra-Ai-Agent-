@@ -39,7 +39,8 @@ class SafetyGate(
     suspend fun requestApproval(
         tool: LyraTool,
         preview: String,
-        reason: String
+        reason: String,
+        timeoutMs: Long = DEFAULT_APPROVAL_TIMEOUT_MS
     ): Boolean = queueMutex.withLock {
         val deferred = CompletableDeferred<Boolean>()
         activeDeferred = deferred
@@ -51,7 +52,7 @@ class SafetyGate(
             reason = reason
         )
         try {
-            deferred.await()
+            kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
         } finally {
             activeDeferred = null
             _pendingRequest.value = null
@@ -64,6 +65,10 @@ class SafetyGate(
 
     fun cancelCurrent() {
         activeDeferred?.complete(false)
+    }
+
+    companion object {
+        const val DEFAULT_APPROVAL_TIMEOUT_MS = 120_000L
     }
 
     suspend fun logAction(

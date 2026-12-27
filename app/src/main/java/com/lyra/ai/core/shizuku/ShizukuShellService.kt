@@ -17,9 +17,14 @@ class ShizukuShellService : IShizukuShellService.Stub() {
     override fun execCommand(command: String): String {
         return try {
             val process = Runtime.getRuntime().exec(arrayOf("sh", "-c", command))
+            val finished = process.waitFor(COMMAND_TIMEOUT_SECONDS, java.util.concurrent.TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                return "EXIT=-2\nShizuku command timeout (${COMMAND_TIMEOUT_SECONDS}s)"
+            }
             val stdout = readCapped(process.inputStream)
             val stderr = readCapped(process.errorStream)
-            val exitCode = process.waitFor()
+            val exitCode = process.exitValue()
             if (exitCode == 0) {
                 "EXIT=0\n${stdout.trim()}"
             } else {
@@ -45,5 +50,6 @@ class ShizukuShellService : IShizukuShellService.Stub() {
 
     companion object {
         private const val MAX_OUTPUT_CHARS = 20 * 1024
+        private const val COMMAND_TIMEOUT_SECONDS = 20L
     }
 }

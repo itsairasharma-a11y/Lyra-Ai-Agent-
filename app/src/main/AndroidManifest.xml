@@ -19,6 +19,8 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission
         android:name="android.permission.WRITE_SECURE_SETTINGS"
         tools:ignore="ProtectedPermissions" />
@@ -53,6 +55,7 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.MyApplication"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:usesCleartextTraffic="false">
         <activity
             android:name=".MainActivity"
@@ -75,11 +78,27 @@
             android:name="com.lyra.ai.core.termux.TermuxResultReceiver"
             android:exported="false" />
 
+        <!-- Journal reminder scheduler receiver (daily inexact alarm + reboot reschedule) -->
+        <receiver
+            android:name="com.lyra.ai.core.journal.JournalReminderReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="com.lyra.ai.ACTION_JOURNAL_REMINDER" />
+            </intent-filter>
+        </receiver>
+
         <!-- Phase 2 Live Voice foreground microphone service -->
         <service
             android:name="com.lyra.ai.core.voice.LyraLiveService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+
+        <!-- Phase 5 Autonomous Coding Agent foreground service -->
+        <service
+            android:name="com.lyra.ai.core.coding.CodingAgentService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <!-- Default Digital Assistant (ROLE_ASSISTANT) services -->
         <service
