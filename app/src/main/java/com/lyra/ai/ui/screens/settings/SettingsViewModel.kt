@@ -18,6 +18,7 @@ import com.lyra.ai.core.llm.LlmProviderType
 import com.lyra.ai.core.llm.LlmRouter
 import com.lyra.ai.core.security.ApiKeyStore
 import com.lyra.ai.core.voice.GeminiLiveClient
+import com.lyra.ai.core.voice.VoiceDiagnosticsLog
 import com.lyra.ai.core.wakeword.WakeWordEngine
 import com.lyra.ai.ui.theme.ThemeMode
 import kotlinx.coroutines.Dispatchers
@@ -41,7 +42,10 @@ data class SettingsUiState(
     val isLiveModelsDialog: Boolean = false,
     val wakeWordEngineName: String = "",
     val wakeWordReady: Boolean = false,
-    val wakeWordStatus: String = ""
+    val wakeWordStatus: String = "",
+    val liveWsTestOk: Boolean? = null,
+    val liveWsStatus: String? = null,
+    val isTestingLiveWs: Boolean = false
 )
 
 class SettingsViewModel(
@@ -103,6 +107,33 @@ class SettingsViewModel(
         val clamped = value.coerceIn(0.15f, 0.60f)
         prefsRepo.setWakeWordSensitivity(clamped)
         wakeWordEngine.setSensitivity(clamped)
+    }
+    fun setSpeakingSpeed(speed: Float) = viewModelScope.launch {
+        prefsRepo.setSpeakingSpeed(speed.coerceIn(0.7f, 1.4f))
+    }
+    fun setManualMicMode(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setManualMicMode(enabled)
+        VoiceDiagnosticsLog.info("Settings", "Manual mic / PTT mode = $enabled")
+    }
+    fun setWakePhrases(phrases: String) = viewModelScope.launch {
+        prefsRepo.setWakePhrases(phrases)
+        wakeWordEngine.setKeywords(phrases)
+        local.update { it.copy(statusMessage = "Wake phrases saved.", keyTestOk = true) }
+    }
+    fun verifyWakeModel() = viewModelScope.launch {
+        wakeWordEngine.refreshStatus()
+        local.update {
+            it.copy(
+                wakeWordReady = wakeWordEngine.isReady,
+                wakeWordStatus = wakeWordEngine.statusMessage,
+                statusMessage = wakeWordEngine.statusMessage,
+                keyTestOk = wakeWordEngine.isReady
+            )
+        }
+        VoiceDiagnosticsLog.info("WakeWord", "Verify: ready=${wakeWordEngine.isReady} | ${wakeWordEngine.statusMessage}")
+    }
+    fun clearVoiceDiagnostics() {
+        VoiceDiagnosticsLog.clear()
     }
     fun markOverlayTipShown() = viewModelScope.launch { prefsRepo.setOverlayTipShown(true) }
     fun setAffectiveVoice(enabled: Boolean) = viewModelScope.launch { prefsRepo.setAffectiveVoice(enabled) }
@@ -287,6 +318,55 @@ class SettingsViewModel(
                             isBusy = false,
                             statusMessage = err.message ?: "Live models fetch nahi hue.",
                             keyTestOk = false
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun testLiveWebSocket() {
+        viewModelScope.launch {
+            val prefs = prefsRepo.getSnapshot()
+            val key = apiKeyStore.getGeminiKey().orEmpty()
+            if (key.isEmpty()) {
+                local.update {
+                    it.copy(
+                        isTestingLiveWs = false,
+                        liveWsTestOk = false,
+                        liveWsStatus = "Google Gemini API key missing hai."
+                    )
+                }
+                return@launch
+            }
+            local.update {
+                it.copy(
+                    isTestingLiveWs = true,
+                    liveWsTestOk = null,
+                    liveWsStatus = "Live WebSocket handshake test chal raha hai..."
+                )
+            }
+            GeminiLiveClient().testLiveConnection(
+                apiKey = key,
+                preferredModelId = prefs.liveVoiceModelId,
+                voiceName = prefs.voiceName,
+                affectiveVoice = prefs.affectiveVoice
+            ).fold(
+                onSuccess = { msg ->
+                    local.update {
+                        it.copy(
+                            isTestingLiveWs = false,
+                            liveWsTestOk = true,
+                            liveWsStatus = msg
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    local.update {
+                        it.copy(
+                            isTestingLiveWs = false,
+                            liveWsTestOk = false,
+                            liveWsStatus = err.message ?: "Live WebSocket connect nahi hua."
                         )
                     }
                 }

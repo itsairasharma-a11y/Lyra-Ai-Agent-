@@ -14,4 +14,7 @@ interface WakeWordEngine {
     fun feed(pcm16k: ShortArray, length: Int = pcm16k.size)
     fun setSensitivity(sensitivity: Float)
     fun setListener(onWakeWordDetected: (phrase: String, confidence: Float) -> Unit)
+    fun setKeywords(rawPhrases: String) {}
+    fun refreshStatus() {}
+    fun release() {}
 }

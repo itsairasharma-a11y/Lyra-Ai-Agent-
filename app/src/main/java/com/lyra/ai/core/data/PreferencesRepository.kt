@@ -78,6 +78,9 @@ data class UserPrefs(
     val voiceStyle: VoiceStylePreset = VoiceStylePreset.SOFT,
     val pauseAfterSpeak: PauseAfterSpeak = PauseAfterSpeak.AUTO,
     val wakeWordSensitivity: Float = 0.35f,
+    val speakingSpeed: Float = 1.0f,
+    val manualMicMode: Boolean = false,
+    val wakePhrases: String = "HEY LYRA, HELLO LYRA, WAKE UP LYRA, LYRA",
     val overlayTipShown: Boolean = false,
     val autoRememberAfterChat: Boolean = true,
     val preferredMusicApp: String = "",
@@ -157,6 +160,9 @@ class PreferencesRepository(private val context: Context) {
             voiceStyle = VoiceStylePreset.entries.firstOrNull { it.name == p[KEY_VOICE_STYLE] } ?: VoiceStylePreset.SOFT,
             pauseAfterSpeak = PauseAfterSpeak.entries.firstOrNull { it.name == p[KEY_PAUSE_AFTER_SPEAK] } ?: PauseAfterSpeak.AUTO,
             wakeWordSensitivity = p[KEY_WAKE_SENSITIVITY] ?: 0.35f,
+            speakingSpeed = (p[KEY_SPEAKING_SPEED] ?: 1.0f).coerceIn(0.7f, 1.4f),
+            manualMicMode = p[KEY_MANUAL_MIC_MODE] ?: false,
+            wakePhrases = p[KEY_WAKE_PHRASES]?.takeIf { it.isNotBlank() } ?: UserPrefs().wakePhrases,
             overlayTipShown = p[KEY_OVERLAY_TIP_SHOWN] ?: false,
             autoRememberAfterChat = p[KEY_AUTO_REMEMBER] ?: true,
             preferredMusicApp = p[KEY_PREFERRED_MUSIC_APP] ?: "",
@@ -230,6 +236,9 @@ class PreferencesRepository(private val context: Context) {
     suspend fun setVoiceStyle(style: VoiceStylePreset) = editPrefs { it[KEY_VOICE_STYLE] = style.name }
     suspend fun setPauseAfterSpeak(pause: PauseAfterSpeak) = editPrefs { it[KEY_PAUSE_AFTER_SPEAK] = pause.name }
     suspend fun setWakeWordSensitivity(value: Float) = editPrefs { it[KEY_WAKE_SENSITIVITY] = value.coerceIn(0.15f, 0.60f) }
+    suspend fun setSpeakingSpeed(speed: Float) = editPrefs { it[KEY_SPEAKING_SPEED] = speed.coerceIn(0.7f, 1.4f) }
+    suspend fun setManualMicMode(enabled: Boolean) = editPrefs { it[KEY_MANUAL_MIC_MODE] = enabled }
+    suspend fun setWakePhrases(phrases: String) = editPrefs { it[KEY_WAKE_PHRASES] = phrases.trim() }
     suspend fun setOverlayTipShown(shown: Boolean) = editPrefs { it[KEY_OVERLAY_TIP_SHOWN] = shown }
     suspend fun setAutoRememberAfterChat(enabled: Boolean) = editPrefs { it[KEY_AUTO_REMEMBER] = enabled }
     suspend fun setPreferredMusicApp(pkgOrName: String) = editPrefs { it[KEY_PREFERRED_MUSIC_APP] = pkgOrName.trim() }
@@ -324,6 +333,9 @@ class PreferencesRepository(private val context: Context) {
         private val KEY_VOICE_STYLE = stringPreferencesKey("voice_style")
         private val KEY_PAUSE_AFTER_SPEAK = stringPreferencesKey("pause_after_speak")
         private val KEY_WAKE_SENSITIVITY = androidx.datastore.preferences.core.floatPreferencesKey("wake_sensitivity")
+        private val KEY_SPEAKING_SPEED = androidx.datastore.preferences.core.floatPreferencesKey("speaking_speed")
+        private val KEY_MANUAL_MIC_MODE = booleanPreferencesKey("manual_mic_mode")
+        private val KEY_WAKE_PHRASES = stringPreferencesKey("wake_phrases")
         private val KEY_OVERLAY_TIP_SHOWN = booleanPreferencesKey("overlay_tip_shown")
         private val KEY_AUTO_REMEMBER = booleanPreferencesKey("auto_remember_after_chat")
         private val KEY_PREFERRED_MUSIC_APP = stringPreferencesKey("preferred_music_app")

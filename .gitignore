@@ -17,3 +17,6 @@ local.properties
 .env
 debug.keystore
 .android-preview/
+app/libs/*.aar
+app/src/main/assets/kws/*.onnx
+app/src/main/assets/kws/bpe.model

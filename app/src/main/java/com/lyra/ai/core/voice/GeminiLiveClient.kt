@@ -2,12 +2,14 @@ package com.lyra.ai.core.voice
 
 import android.util.Base64
 import com.lyra.ai.core.data.PauseAfterSpeak
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -35,19 +37,21 @@ interface LiveSessionCallbacks {
     fun onConnected(modelId: String)
     fun onAudioChunk24k(pcmBytes: ByteArray)
     fun onTranscript(text: String)
+    fun onUserTranscript(text: String) {}
     fun onThinking()
     fun onInterrupted()
     fun onTurnComplete()
     fun onIdleTimeout()
-    fun onDisconnected(reason: String)
+    fun onDisconnected(reason: String, closeCode: Int = 0)
 }
 
 /**
  * Gemini v1beta BidiGenerateContent WebSocket client.
  * - Authenticates via `x-goog-api-key` header ONLY (never URL params).
- * - Dynamically resolves a Live-capable model from `models.list` (no hardcoded model ID).
- * - Registers exactly four bridge tools: dispatch_tasks, get_task_status, stop_all_tasks, go_to_sleep.
- * - Enforces a 2-minute idle auto-sleep timer that closes the WebSocket fully (zero API cost).
+ * - Dynamically resolves a Live-capable model from `models.list`.
+ * - Supports affective dialog, input+output transcription, session resumption handles,
+ *   manual activityStart/activityEnd signaling (for PauseAfterSpeak.OFF / Push-to-Talk),
+ *   and a real WebSocket handshake diagnostic test.
  */
 class GeminiLiveClient(
     private val okHttpClient: OkHttpClient = defaultClient()
@@ -58,6 +62,15 @@ class GeminiLiveClient(
     private val lastActivityMs = AtomicLong(0L)
     private val setupComplete = AtomicBoolean(false)
     private val connectedNotified = AtomicBoolean(false)
+
+    @Volatile
+    private var sessionResumptionHandle: String? = null
+
+    fun hasResumptionHandle(): Boolean = !sessionResumptionHandle.isNullOrBlank()
+
+    fun clearResumptionHandle() {
+        sessionResumptionHandle = null
+    }
 
     suspend fun listLiveModels(apiKey: String): Result<List<String>> = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
@@ -139,6 +152,102 @@ class GeminiLiveClient(
         }
     }
 
+    /**
+     * Performs a real BidiGenerateContent WebSocket handshake test (resolves model, sends minimal setup,
+     * waits for `setupComplete`, then closes cleanly).
+     */
+    suspend fun testLiveConnection(
+        apiKey: String,
+        preferredModelId: String = DEFAULT_LIVE_MODEL,
+        voiceName: String = "Aoede",
+        affectiveVoice: Boolean = true
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Google Gemini API key missing hai."))
+        }
+        val modelId = discoverLiveModelId(cleanKey, preferredModelId).getOrElse {
+            return@withContext Result.failure(it)
+        }
+        val startMs = System.currentTimeMillis()
+        val outcome = CompletableDeferred<Result<String>>()
+        val request = Request.Builder()
+            .url(WS_ENDPOINT)
+            .addHeader("x-goog-api-key", cleanKey)
+            .build()
+
+        val ws = okHttpClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                val setup = buildSetupMessage(
+                    modelId = modelId,
+                    voiceName = voiceName,
+                    pauseAfterSpeak = PauseAfterSpeak.AUTO,
+                    systemInstruction = "Health check session.",
+                    affectiveVoice = affectiveVoice,
+                    includeAffectiveField = false,
+                    resumptionHandle = null
+                )
+                webSocket.send(setup.toString())
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                handleProbeMessage(webSocket, text, modelId, startMs, outcome)
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                handleProbeMessage(webSocket, bytes.utf8(), modelId, startMs, outcome)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (!outcome.isCompleted) {
+                    val code = response?.code
+                    val msg = if (code != null) friendlyHttpError(code, "") else friendlyThrowableError(t)
+                    outcome.complete(Result.failure(IllegalStateException(msg)))
+                }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (!outcome.isCompleted) {
+                    outcome.complete(Result.failure(IllegalStateException(friendlyCloseReason(code, reason))))
+                }
+            }
+        })
+
+        val res = withTimeoutOrNull(SETUP_TIMEOUT_MS) { outcome.await() }
+            ?: Result.failure(IllegalStateException("Live WebSocket handshake timeout ($modelId)."))
+        runCatching { ws.close(1000, "Probe complete") }
+        res.onSuccess {
+            VoiceDiagnosticsLog.info("GeminiLive", "WS probe OK: $it")
+        }.onFailure {
+            VoiceDiagnosticsLog.error("GeminiLive", "WS probe failed: ${it.message}")
+        }
+        res
+    }
+
+    private fun handleProbeMessage(
+        ws: WebSocket,
+        raw: String,
+        modelId: String,
+        startMs: Long,
+        outcome: CompletableDeferred<Result<String>>
+    ) {
+        if (outcome.isCompleted) return
+        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        val errObj = json.optJSONObject("error")
+        if (errObj != null) {
+            val code = errObj.optInt("code", 0)
+            val msg = errObj.optString("message", "").ifBlank { "Live WS error" }
+            outcome.complete(Result.failure(IllegalStateException(if (code > 0) friendlyHttpError(code, raw) else msg)))
+            ws.close(1000, "Probe error")
+            return
+        }
+        if (json.has("setupComplete")) {
+            val rtt = System.currentTimeMillis() - startMs
+            outcome.complete(Result.success("Live WS OK ($modelId · ${rtt}ms)"))
+            ws.close(1000, "Probe OK")
+        }
+    }
+
     fun connect(
         scope: CoroutineScope,
         apiKey: String,
@@ -147,7 +256,10 @@ class GeminiLiveClient(
         pauseAfterSpeak: PauseAfterSpeak,
         systemInstruction: String,
         toolHandler: LiveToolHandler,
-        callbacks: LiveSessionCallbacks
+        callbacks: LiveSessionCallbacks,
+        affectiveVoice: Boolean = true,
+        includeAffectiveField: Boolean = affectiveVoice,
+        useSessionResumption: Boolean = true
     ) {
         disconnect("Reconnecting")
         val cleanKey = apiKey.trim()
@@ -160,11 +272,25 @@ class GeminiLiveClient(
         setupComplete.set(false)
         connectedNotified.set(false)
 
+        val handle = if (useSessionResumption) sessionResumptionHandle else null
+        VoiceDiagnosticsLog.info(
+            "GeminiLive",
+            "Connecting $modelId (voice=$voiceName, affective=$affectiveVoice, resume=${handle != null})"
+        )
+
         val createdWs = okHttpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
                 if (ws !== webSocket) return
                 lastActivityMs.set(System.currentTimeMillis())
-                val setupMsg = buildSetupMessage(modelId, voiceName, pauseAfterSpeak, systemInstruction)
+                val setupMsg = buildSetupMessage(
+                    modelId = modelId,
+                    voiceName = voiceName,
+                    pauseAfterSpeak = pauseAfterSpeak,
+                    systemInstruction = systemInstruction,
+                    affectiveVoice = affectiveVoice,
+                    includeAffectiveField = includeAffectiveField,
+                    resumptionHandle = handle
+                )
                 ws.send(setupMsg.toString())
                 startSetupWatchdog(scope, ws, modelId, callbacks)
             }
@@ -186,21 +312,21 @@ class GeminiLiveClient(
                 stopSetupWatchdog()
                 stopIdleWatchdog()
                 runCatching { ws.close(1000, null) }
-                callbacks.onDisconnected(friendlyCloseReason(code, reason))
+                val friendly = friendlyCloseReason(code, reason)
+                VoiceDiagnosticsLog.warn("GeminiLive", "Closing ($code): $friendly")
+                callbacks.onDisconnected(friendly, code)
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 if (ws !== webSocket) return
                 webSocket = null
                 setupComplete.set(false)
-                val code = response?.code
-                val msg = when {
-                    code != null -> friendlyHttpError(code, "")
-                    else -> friendlyThrowableError(t)
-                }
+                val code = response?.code ?: 0
+                val msg = if (code > 0) friendlyHttpError(code, "") else friendlyThrowableError(t)
                 stopSetupWatchdog()
                 stopIdleWatchdog()
-                callbacks.onDisconnected(msg)
+                VoiceDiagnosticsLog.error("GeminiLive", "Failure ($code): $msg")
+                callbacks.onDisconnected(msg, code)
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
@@ -209,7 +335,9 @@ class GeminiLiveClient(
                 setupComplete.set(false)
                 stopSetupWatchdog()
                 stopIdleWatchdog()
-                callbacks.onDisconnected(friendlyCloseReason(code, reason))
+                val friendly = friendlyCloseReason(code, reason)
+                if (code != 1000) VoiceDiagnosticsLog.warn("GeminiLive", "Closed ($code): $friendly")
+                callbacks.onDisconnected(friendly, code)
             }
         })
         webSocket = createdWs
@@ -234,6 +362,34 @@ class GeminiLiveClient(
             )
         )
         ws.send(payload.toString())
+    }
+
+    /**
+     * Manual turn-start signal used when PauseAfterSpeak.OFF / Push-to-Talk mode is active.
+     */
+    fun sendActivityStart(): Boolean {
+        val ws = webSocket ?: return false
+        if (!setupComplete.get()) return false
+        lastActivityMs.set(System.currentTimeMillis())
+        val payload = JSONObject().put(
+            "realtimeInput",
+            JSONObject().put("activityStart", JSONObject())
+        )
+        return runCatching { ws.send(payload.toString()) }.getOrDefault(false)
+    }
+
+    /**
+     * Manual turn-end signal used when PauseAfterSpeak.OFF / Push-to-Talk mode is active.
+     */
+    fun sendActivityEnd(): Boolean {
+        val ws = webSocket ?: return false
+        if (!setupComplete.get()) return false
+        lastActivityMs.set(System.currentTimeMillis())
+        val payload = JSONObject().put(
+            "realtimeInput",
+            JSONObject().put("activityEnd", JSONObject())
+        )
+        return runCatching { ws.send(payload.toString()) }.getOrDefault(false)
     }
 
     fun sendImageJpeg(jpegBytes: ByteArray) {
@@ -325,7 +481,10 @@ class GeminiLiveClient(
             delay(SETUP_TIMEOUT_MS)
             if (ws === webSocket && !setupComplete.get()) {
                 disconnect("Setup timeout")
-                callbacks.onDisconnected("Live session setup time out hua ($modelId). Doosra live model try karo ya network check karo.")
+                callbacks.onDisconnected(
+                    "Live session setup time out hua ($modelId). Doosra live model try karo ya network check karo.",
+                    408
+                )
             }
         }
     }
@@ -360,6 +519,7 @@ class GeminiLiveClient(
         setupComplete.set(true)
         lastActivityMs.set(System.currentTimeMillis())
         if (connectedNotified.compareAndSet(false, true)) {
+            VoiceDiagnosticsLog.info("GeminiLive", "Connected & ready ($modelId)")
             callbacks.onConnected(modelId)
             startIdleWatchdog(scope, callbacks)
         }
@@ -375,35 +535,39 @@ class GeminiLiveClient(
     ) {
         val root = runCatching { JSONObject(rawText) }.getOrNull() ?: return
 
-        // Surface explicit server errors cleanly
         val errObj = root.optJSONObject("error")
         if (errObj != null) {
             val code = errObj.optInt("code", 0)
             val msg = errObj.optString("message", "").ifBlank { "Gemini Live error" }
             disconnect("Server error")
-            callbacks.onDisconnected(if (code > 0) friendlyHttpError(code, rawText) else msg)
+            callbacks.onDisconnected(if (code > 0) friendlyHttpError(code, rawText) else msg, code)
             return
         }
 
-        // Wait for setupComplete acknowledgment before streaming mic PCM
+        // Capture session resumption handle when server rotates state
+        root.optJSONObject("sessionResumptionUpdate")?.let { upd ->
+            val resumable = upd.optBoolean("resumable", true)
+            val newHandle = upd.optString("newHandle", "").trim()
+            if (resumable && newHandle.isNotEmpty()) {
+                sessionResumptionHandle = newHandle
+            }
+        }
+
         if (root.has("setupComplete")) {
             markSessionReady(scope, modelId, callbacks)
             return
         }
 
-        // Server warning before closing session
         if (root.has("goAway")) {
             disconnect("Session rotated by server")
-            callbacks.onDisconnected("Session time limit poora hua. Wake tap karke dobara connect karo.")
+            callbacks.onDisconnected("Session rotated — auto-reconnecting...", GO_AWAY_CODE)
             return
         }
 
-        // Fallback if server sends content before explicit setupComplete
         if (!setupComplete.get()) {
             markSessionReady(scope, modelId, callbacks)
         }
 
-        // Tool calls
         val toolCall = root.optJSONObject("toolCall")
         if (toolCall != null) {
             lastActivityMs.set(System.currentTimeMillis())
@@ -444,6 +608,12 @@ class GeminiLiveClient(
             return
         }
 
+        val inTranscript = serverContent.optJSONObject("inputTranscription")?.optString("text", "").orEmpty()
+        if (inTranscript.isNotBlank()) {
+            lastActivityMs.set(System.currentTimeMillis())
+            callbacks.onUserTranscript(inTranscript)
+        }
+
         val outTranscript = serverContent.optJSONObject("outputTranscription")?.optString("text", "").orEmpty()
         if (outTranscript.isNotBlank()) {
             lastActivityMs.set(System.currentTimeMillis())
@@ -478,11 +648,14 @@ class GeminiLiveClient(
         }
     }
 
-    private fun buildSetupMessage(
+    internal fun buildSetupMessage(
         modelId: String,
         voiceName: String,
         pauseAfterSpeak: PauseAfterSpeak,
-        systemInstruction: String
+        systemInstruction: String,
+        affectiveVoice: Boolean = true,
+        includeAffectiveField: Boolean = affectiveVoice,
+        resumptionHandle: String? = null
     ): JSONObject {
         val fullModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
         val declarations = JSONArray().apply {
@@ -524,42 +697,56 @@ class GeminiLiveClient(
             }
         }
 
-        return JSONObject().put(
-            "setup",
-            JSONObject()
-                .put("model", fullModel)
-                .put(
-                    "generationConfig",
-                    JSONObject()
-                        .put("responseModalities", JSONArray().put("AUDIO"))
-                        .put(
-                            "speechConfig",
-                            JSONObject().put(
-                                "voiceConfig",
-                                JSONObject().put(
-                                    "prebuiltVoiceConfig",
-                                    JSONObject().put("voiceName", voiceName.ifBlank { "Aoede" })
-                                )
-                            )
-                        )
-                )
-                .put(
-                    "realtimeInputConfig",
-                    JSONObject().put("automaticActivityDetection", vadConfig)
-                )
-                .put("outputAudioTranscription", JSONObject())
-                .put(
-                    "systemInstruction",
+        val effectiveInstruction = if (affectiveVoice) {
+            "$systemInstruction\nUse expressive, emotionally attuned vocal intonation matching the user's mood while remaining natural and clear."
+        } else {
+            "$systemInstruction\nMaintain a calm, balanced, neutral vocal delivery."
+        }
+
+        val genConfig = JSONObject()
+            .put("responseModalities", JSONArray().put("AUDIO"))
+            .put(
+                "speechConfig",
+                JSONObject().put(
+                    "voiceConfig",
                     JSONObject().put(
-                        "parts",
-                        JSONArray().put(JSONObject().put("text", systemInstruction))
+                        "prebuiltVoiceConfig",
+                        JSONObject().put("voiceName", voiceName.ifBlank { "Aoede" })
                     )
                 )
-                .put(
-                    "tools",
-                    JSONArray().put(JSONObject().put("functionDeclarations", declarations))
+            )
+        if (includeAffectiveField) {
+            genConfig.put("enableAffectiveDialog", true)
+        }
+
+        val setupObj = JSONObject()
+            .put("model", fullModel)
+            .put("generationConfig", genConfig)
+            .put(
+                "realtimeInputConfig",
+                JSONObject().put("automaticActivityDetection", vadConfig)
+            )
+            .put("inputAudioTranscription", JSONObject())
+            .put("outputAudioTranscription", JSONObject())
+            .put(
+                "systemInstruction",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("text", effectiveInstruction))
                 )
-        )
+            )
+            .put(
+                "tools",
+                JSONArray().put(JSONObject().put("functionDeclarations", declarations))
+            )
+
+        if (resumptionHandle != null) {
+            setupObj.put("sessionResumption", JSONObject().put("handle", resumptionHandle))
+        } else {
+            setupObj.put("sessionResumption", JSONObject())
+        }
+
+        return JSONObject().put("setup", setupObj)
     }
 
     private fun friendlyCloseReason(code: Int, reason: String): String {
@@ -598,6 +785,7 @@ class GeminiLiveClient(
         private const val WS_ENDPOINT =
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
         private const val SETUP_TIMEOUT_MS = 15_000L
+        const val GO_AWAY_CODE = 1001
         const val IDLE_SLEEP_TIMEOUT_MS = 120_000L // 2 minutes
         const val AUTO_LIVE_MODEL = "auto"
         const val DEFAULT_LIVE_MODEL = "gemini-3.8-live"
@@ -639,7 +827,7 @@ class GeminiLiveClient(
 
         private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS) // infinite read timeout for WebSocket
+            .readTimeout(0, TimeUnit.MILLISECONDS)
             .pingInterval(25, TimeUnit.SECONDS)
             .build()
     }

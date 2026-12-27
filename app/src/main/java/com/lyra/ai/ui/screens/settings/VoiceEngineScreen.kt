@@ -1,6 +1,8 @@
 package com.lyra.ai.ui.screens.settings
 
-import android.speech.tts.TextToSpeech
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,7 +34,12 @@ import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.VolumeUp
@@ -72,13 +79,20 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.lyra.ai.core.config.FeatureFlags
+import com.lyra.ai.core.data.LyraLanguage
 import com.lyra.ai.core.data.PauseAfterSpeak
 import com.lyra.ai.core.data.VoicePreset
 import com.lyra.ai.core.data.VoiceStylePreset
 import com.lyra.ai.core.llm.GeminiClient
 import com.lyra.ai.core.llm.LlmProviderType
 import com.lyra.ai.core.voice.GeminiLiveClient
+import com.lyra.ai.core.voice.LiveVoiceState
+import com.lyra.ai.core.voice.LyraLiveService
+import com.lyra.ai.core.voice.LyraTtsManager
+import com.lyra.ai.core.voice.VoiceDiagnosticsLog
+import com.lyra.ai.core.voice.VoiceLogLevel
 import com.lyra.ai.ui.components.GradientButton
 import com.lyra.ai.ui.components.LyraTopBar
 import com.lyra.ai.ui.components.NeumorphicCard
@@ -87,7 +101,6 @@ import com.lyra.ai.ui.components.SectionHeader
 import com.lyra.ai.ui.components.SelectableRow
 import com.lyra.ai.ui.components.ToggleRow
 import com.lyra.ai.ui.theme.LyraThemeTokens
-import java.util.Locale
 import kotlin.math.roundToInt
 
 @Composable
@@ -111,27 +124,25 @@ fun VoiceEngineScreen(
     var sensitivitySlider by remember(state.prefs.wakeWordSensitivity) {
         mutableFloatStateOf(state.prefs.wakeWordSensitivity)
     }
-
-    var ttsReady by remember { mutableStateOf(false) }
-    var ttsError by remember { mutableStateOf<String?>(null) }
-    val tts = remember {
-        var engine: TextToSpeech? = null
-        engine = TextToSpeech(context.applicationContext) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                engine?.language = Locale("hi", "IN")
-                ttsReady = true
-                ttsError = null
-            } else {
-                ttsReady = false
-                ttsError = "Phone ka TTS engine ready nahi hai."
-            }
-        }
-        engine
+    var speedSlider by remember(state.prefs.speakingSpeed) {
+        mutableFloatStateOf(state.prefs.speakingSpeed)
     }
+    var wakePhrasesInput by remember(state.prefs.wakePhrases) {
+        mutableStateOf(state.prefs.wakePhrases)
+    }
+    var showDiagnostics by remember { mutableStateOf(false) }
+
+    val liveSnapshot by LyraLiveService.snapshot.collectAsStateWithLifecycle()
+    val diagnosticsEntries by VoiceDiagnosticsLog.entries.collectAsStateWithLifecycle()
+    val hasMicPermission = remember {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    val ttsManager = remember { LyraTtsManager(context.applicationContext).apply { ensureInitialized() } }
+    val ttsStatus by ttsManager.status.collectAsStateWithLifecycle()
     DisposableEffect(Unit) {
-        onDispose {
-            runCatching { tts.stop(); tts.shutdown() }
-        }
+        onDispose { ttsManager.shutdown() }
     }
 
     Column(
@@ -173,6 +184,37 @@ fun VoiceEngineScreen(
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.textSecondary
+                    )
+                }
+            }
+
+            // Live Voice Engine health status strip
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    StatusBadgeChip(
+                        label = if (hasMicPermission) "Mic OK" else "Mic Denied",
+                        ok = hasMicPermission
+                    )
+                    StatusBadgeChip(
+                        label = "Route: ${liveSnapshot.audioRouteLabel}",
+                        ok = liveSnapshot.isBluetoothActive || liveSnapshot.audioRouteLabel != "Stopped"
+                    )
+                    StatusBadgeChip(
+                        label = if (state.wakeWordReady) "Wake Ready" else "Wake Missing",
+                        ok = state.wakeWordReady
+                    )
+                    StatusBadgeChip(
+                        label = when (state.liveWsTestOk) {
+                            true -> "Live WS OK"
+                            false -> "Live WS Err"
+                            null -> "Live: ${liveSnapshot.state.label}"
+                        },
+                        ok = state.liveWsTestOk ?: (liveSnapshot.state in setOf(LiveVoiceState.LISTENING, LiveVoiceState.SPEAKING, LiveVoiceState.THINKING))
                     )
                 }
             }
@@ -354,8 +396,74 @@ fun VoiceEngineScreen(
                                 Text("0.60 (Sensitive)", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                             }
                         }
+
+                        if (state.prefs.pauseAfterSpeak == PauseAfterSpeak.OFF || state.prefs.manualMicMode) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(palette.accentStart.copy(alpha = 0.14f))
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "Manual turn active (activityStart/End)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.textPrimary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (liveSnapshot.state in setOf(LiveVoiceState.LISTENING, LiveVoiceState.SPEAKING)) {
+                                    OutlinedNeumorphicButton(
+                                        text = if (liveSnapshot.pttActive) "End Turn" else "Speak",
+                                        onClick = {
+                                            LyraLiveService.sendAction(
+                                                context,
+                                                if (liveSnapshot.pttActive) LyraLiveService.ACTION_PTT_END else LyraLiveService.ACTION_PTT_START
+                                            )
+                                        },
+                                        testTag = "ptt_turn_button"
+                                    )
+                                }
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = wakePhrasesInput,
+                            onValueChange = { wakePhrasesInput = it },
+                            label = { Text("Wake phrases (comma-separated)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().testTag("wake_phrases_input")
+                        )
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedNeumorphicButton(
+                                text = "Save phrases",
+                                onClick = { viewModel.setWakePhrases(wakePhrasesInput) },
+                                modifier = Modifier.weight(1f),
+                                testTag = "save_wake_phrases_button"
+                            )
+                            OutlinedNeumorphicButton(
+                                text = "Verify Model",
+                                leadingIcon = Icons.Rounded.Refresh,
+                                onClick = viewModel::verifyWakeModel,
+                                modifier = Modifier.weight(1f),
+                                testTag = "verify_wake_model_button"
+                            )
+                        }
                     }
                 }
+            }
+
+            item {
+                ToggleRow(
+                    title = "Manual mic / Push-to-Talk mode",
+                    subtitle = "Silence ke bajay button se turn start/end bhejo",
+                    checked = state.prefs.manualMicMode,
+                    onCheckedChange = viewModel::setManualMicMode,
+                    icon = Icons.Rounded.Mic,
+                    testTag = "manual_mic_mode_toggle"
+                )
             }
 
             // Voice Card (Phase 2)
@@ -416,13 +524,34 @@ fun VoiceEngineScreen(
                             }
                         }
 
-                        OutlinedNeumorphicButton(
-                            text = "Live models fetch karo (models.list)",
-                            enabled = !state.isBusy,
-                            onClick = viewModel::fetchLiveModels,
-                            modifier = Modifier.fillMaxWidth(),
-                            testTag = "fetch_live_models_button"
-                        )
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedNeumorphicButton(
+                                text = "Live models fetch",
+                                enabled = !state.isBusy,
+                                onClick = viewModel::fetchLiveModels,
+                                modifier = Modifier.weight(1f),
+                                testTag = "fetch_live_models_button"
+                            )
+                            OutlinedNeumorphicButton(
+                                text = if (state.isTestingLiveWs) "Testing..." else "Test Live WS",
+                                enabled = !state.isTestingLiveWs,
+                                onClick = viewModel::testLiveWebSocket,
+                                modifier = Modifier.weight(1f),
+                                testTag = "test_live_ws_button"
+                            )
+                        }
+
+                        if (state.liveWsStatus != null) {
+                            Text(
+                                text = state.liveWsStatus.orEmpty(),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = when (state.liveWsTestOk) {
+                                    true -> palette.success
+                                    false -> palette.error
+                                    null -> palette.textSecondary
+                                }
+                            )
+                        }
 
                         Text(
                             text = "Active live model: ${state.prefs.liveVoiceModelId}",
@@ -503,44 +632,62 @@ fun VoiceEngineScreen(
                             }
                         }
 
+                        // Speaking speed slider (0.7x - 1.4x)
+                        Column {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Speaking speed", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                                Text(
+                                    text = "${"%.2f".format(speedSlider)}x",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = palette.accentEnd
+                                )
+                            }
+                            Slider(
+                                value = speedSlider,
+                                onValueChange = { speedSlider = it },
+                                onValueChangeFinished = { viewModel.setSpeakingSpeed(speedSlider) },
+                                valueRange = 0.7f..1.4f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = palette.accentEnd,
+                                    activeTrackColor = palette.accentStart
+                                ),
+                                modifier = Modifier.testTag("speaking_speed_slider")
+                            )
+                        }
+
                         OutlinedNeumorphicButton(
-                            text = if (ttsReady) "Ek test line bulwao" else "TTS load ho raha hai...",
+                            text = if (ttsStatus.ready) "Ek test line bulwao" else "TTS load ho raha hai...",
                             leadingIcon = Icons.Rounded.VolumeUp,
-                            enabled = ttsReady,
+                            enabled = ttsStatus.ready,
                             onClick = {
-                                val targetLocale = when (state.prefs.language.name) {
-                                    "ENGLISH" -> Locale("en", "IN")
-                                    else -> Locale("hi", "IN")
+                                val sampleLine = when (state.prefs.language) {
+                                    LyraLanguage.HINDI -> "नमस्ते! मैं लायरा हूँ, आपकी मदद के लिए तैयार हूँ।"
+                                    LyraLanguage.ENGLISH -> "Hi there! I am Lyra, ready to help you."
+                                    LyraLanguage.HINGLISH -> "Namaste! Main LYRA hoon, ${state.prefs.voiceName} voice aur ${state.prefs.voiceStyle.label} style ke saath taiyaar."
                                 }
-                                var langRes = tts.setLanguage(targetLocale)
-                                if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-                                    langRes = tts.setLanguage(Locale.US)
-                                }
-                                val pitch = when (state.prefs.voiceStyle) {
-                                    VoiceStylePreset.CUTE -> 1.18f
-                                    VoiceStylePreset.SOFT -> 0.96f
-                                    VoiceStylePreset.SMART -> 1.02f
-                                }
-                                val rate = when (state.prefs.voiceStyle) {
-                                    VoiceStylePreset.CUTE -> 1.06f
-                                    VoiceStylePreset.SOFT -> 0.90f
-                                    VoiceStylePreset.SMART -> 1.04f
-                                }
-                                tts.setPitch(pitch)
-                                tts.setSpeechRate(rate)
-                                val sampleLine = when (state.prefs.language.name) {
-                                    "HINDI" -> "नमस्ते! मैं लायरा हूँ, आपकी मदद के लिए तैयार हूँ।"
-                                    "ENGLISH" -> "Hi there! I am Lyra, ready to help you."
-                                    else -> "Namaste! Main LYRA hoon, ${state.prefs.voiceName} voice aur ${state.prefs.voiceStyle.label} style ke saath taiyaar."
-                                }
-                                val speakRes = tts.speak(sampleLine, TextToSpeech.QUEUE_FLUSH, null, "lyra_voice_test")
-                                ttsError = if (speakRes == TextToSpeech.ERROR) "Test line speak nahi ho paayi." else null
+                                ttsManager.speak(
+                                    text = sampleLine,
+                                    language = state.prefs.language,
+                                    style = state.prefs.voiceStyle,
+                                    speakingSpeed = speedSlider
+                                )
                             },
                             modifier = Modifier.fillMaxWidth(),
                             testTag = "voice_test_tts_button"
                         )
-                        if (ttsError != null) {
-                            Text(ttsError.orEmpty(), style = MaterialTheme.typography.bodyMedium, color = palette.error)
+                        if (ttsStatus.ready && !ttsStatus.hindiVoiceAvailable) {
+                            OutlinedNeumorphicButton(
+                                text = "Hindi TTS Voice Pack install karo",
+                                onClick = { runCatching { context.startActivity(ttsManager.buildInstallTtsDataIntent()) } },
+                                modifier = Modifier.fillMaxWidth(),
+                                testTag = "install_hindi_tts_button"
+                            )
+                        }
+                        if (ttsStatus.lastError != null) {
+                            Text(ttsStatus.lastError.orEmpty(), style = MaterialTheme.typography.bodyMedium, color = palette.error)
                         }
                     }
                 }
@@ -823,6 +970,68 @@ fun VoiceEngineScreen(
                 }
             }
 
+            item {
+                NeumorphicCard(modifier = Modifier.fillMaxWidth(), contentPadding = 16.dp) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .clickable { showDiagnostics = !showDiagnostics }
+                                .testTag("voice_diagnostics_toggle"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Voice Engine Diagnostics", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                                Text(
+                                    text = "${diagnosticsEntries.size} log events · AEC:${if (liveSnapshot.aecEnabled) "ON" else "-"} NS:${if (liveSnapshot.nsEnabled) "ON" else "-"} AGC:${if (liveSnapshot.agcEnabled) "ON" else "-"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.textSecondary
+                                )
+                            }
+                            if (diagnosticsEntries.isNotEmpty()) {
+                                IconButton(
+                                    onClick = viewModel::clearVoiceDiagnostics,
+                                    modifier = Modifier.testTag("clear_voice_logs_button")
+                                ) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Clear logs", tint = palette.textSecondary)
+                                }
+                            }
+                            Icon(
+                                imageVector = if (showDiagnostics) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = if (showDiagnostics) "Collapse logs" else "Expand logs",
+                                tint = palette.textPrimary
+                            )
+                        }
+                        AnimatedVisibility(visible = showDiagnostics) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (diagnosticsEntries.isEmpty()) {
+                                    Text(
+                                        text = "Abhi koi error ya voice event log nahi hai.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = palette.textSecondary
+                                    )
+                                } else {
+                                    diagnosticsEntries.takeLast(25).asReversed().forEach { entry ->
+                                        val color = when (entry.level) {
+                                            VoiceLogLevel.ERROR -> palette.error
+                                            VoiceLogLevel.WARN -> palette.yellowBadge
+                                            VoiceLogLevel.INFO -> palette.accentEnd
+                                        }
+                                        Text(
+                                            text = "[${entry.formattedTime()}] ${entry.component}: ${entry.message}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = color
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             item { Spacer(modifier = Modifier.height(16.dp)) }
         }
     }
@@ -888,5 +1097,34 @@ private fun UsageMetricBox(label: String, value: String, modifier: Modifier = Mo
         Text(label, style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
         Spacer(modifier = Modifier.height(4.dp))
         Text(value, style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+    }
+}
+
+@Composable
+private fun StatusBadgeChip(label: String, ok: Boolean) {
+    val palette = LyraThemeTokens.palette
+    val tint = if (ok) palette.success else palette.yellowBadge
+    Row(
+        modifier = Modifier
+            .height(36.dp)
+            .clip(RoundedCornerShape(50))
+            .background(tint.copy(alpha = 0.14f))
+            .border(1.dp, tint.copy(alpha = 0.45f), RoundedCornerShape(50))
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(RoundedCornerShape(50))
+                .background(tint)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+            color = palette.textPrimary,
+            maxLines = 1
+        )
     }
 }

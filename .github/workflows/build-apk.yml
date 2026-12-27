@@ -64,6 +64,102 @@ jobs:
             touch .env.example
           fi
 
+      - name: Cache Sherpa-ONNX AAR & KWS model
+        uses: actions/cache@v4
+        with:
+          path: |
+            .voice-cache
+          key: sherpa-kws-gigaspeech-3.3M-2024-01-01-v1
+
+      - name: Download & validate Sherpa-ONNX KWS model and AAR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p .voice-cache app/libs app/src/main/assets/kws
+
+          # 1) GigaSpeech Zipformer 3.3M INT8 KWS model
+          MODEL_ARCHIVE=".voice-cache/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2"
+          MODEL_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2"
+          if [ ! -s "$MODEL_ARCHIVE" ]; then
+            echo "Downloading GigaSpeech Zipformer 3.3M KWS model..."
+            curl -fsSL --retry 3 -o "$MODEL_ARCHIVE" "$MODEL_URL"
+          fi
+          echo "Model archive SHA-256:"
+          sha256sum "$MODEL_ARCHIVE"
+
+          EXTRACT_DIR="$(mktemp -d)"
+          tar -xjf "$MODEL_ARCHIVE" -C "$EXTRACT_DIR"
+          MODEL_SRC="$(find "$EXTRACT_DIR" -maxdepth 2 -type d -name 'sherpa-onnx-kws-zipformer-gigaspeech-*' | head -n 1)"
+          if [ -z "$MODEL_SRC" ]; then
+            echo "::error::Extracted KWS model directory not found."
+            exit 1
+          fi
+
+          # Prefer INT8 quantized ONNX graphs for smaller APK & faster mobile inference
+          cp -f "$(ls "$MODEL_SRC"/encoder*.int8.onnx "$MODEL_SRC"/encoder*.onnx 2>/dev/null | head -n 1)" app/src/main/assets/kws/
+          cp -f "$(ls "$MODEL_SRC"/decoder*.int8.onnx "$MODEL_SRC"/decoder*.onnx 2>/dev/null | head -n 1)" app/src/main/assets/kws/
+          cp -f "$(ls "$MODEL_SRC"/joiner*.int8.onnx "$MODEL_SRC"/joiner*.onnx 2>/dev/null | head -n 1)" app/src/main/assets/kws/
+          cp -f "$MODEL_SRC/tokens.txt" app/src/main/assets/kws/tokens.txt
+          if [ -f "$MODEL_SRC/bpe.model" ]; then
+            cp -f "$MODEL_SRC/bpe.model" app/src/main/assets/kws/bpe.model
+          fi
+
+          # Build validated keywords.txt against actual tokens.txt (or preserve archive's keywords.txt)
+          if [ -f "$MODEL_SRC/keywords.txt" ]; then
+            cp -f "$MODEL_SRC/keywords.txt" app/src/main/assets/kws/keywords.txt
+          else
+            python3 - <<'PY'
+          import pathlib
+          tokens_path = pathlib.Path("app/src/main/assets/kws/tokens.txt")
+          tokens = {line.split()[0] for line in tokens_path.read_text(encoding="utf-8").splitlines() if line.strip()}
+          candidates = [
+              ("HEY_LYRA", ["▁HEY", "▁L", "Y", "R", "A"]),
+              ("HELLO_LYRA", ["▁HELLO", "▁L", "Y", "R", "A"]),
+              ("WAKE_UP_LYRA", ["▁WAKE", "▁UP", "▁L", "Y", "R", "A"]),
+              ("LYRA", ["▁L", "Y", "R", "A"]),
+          ]
+          lines = []
+          for label, pieces in candidates:
+              if all(p in tokens for p in pieces):
+                  lines.append(" ".join(pieces) + f" @{label}")
+          if not lines:
+              # Safe fallback: keep file non-empty with valid tokens warning
+              sample = next(iter(sorted(tokens)), "▁A")
+              lines.append(f"{sample} @LYRA_PLACEHOLDER")
+          pathlib.Path("app/src/main/assets/kws/keywords.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print("Generated keywords.txt with", len(lines), "phrases")
+          PY
+          fi
+          rm -rf "$EXTRACT_DIR"
+
+          # 2) Optional latest prebuilt Sherpa-ONNX Android AAR (non-fatal if upstream changes asset naming)
+          AAR_CACHE=".voice-cache/sherpa-onnx.aar"
+          if [ ! -s "$AAR_CACHE" ]; then
+            AAR_URL="$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest" \
+              | python3 -c 'import json,sys; d=json.load(sys.stdin); assets=d.get("assets",[]); hits=[a["browser_download_url"] for a in assets if a["name"].endswith(".aar") and "static" not in a["name"].lower()]; print(hits[0] if hits else "")' || true)"
+            if [ -n "$AAR_URL" ]; then
+              echo "Downloading Sherpa-ONNX AAR from $AAR_URL"
+              curl -fsSL --retry 3 -o "$AAR_CACHE" "$AAR_URL" || true
+            else
+              echo "::warning::No prebuilt .aar found in latest k2-fsa/sherpa-onnx release — building with manual-mic fallback ready."
+            fi
+          fi
+          if [ -s "$AAR_CACHE" ]; then
+            cp -f "$AAR_CACHE" app/libs/sherpa-onnx.aar
+            echo "AAR SHA-256:"
+            sha256sum app/libs/sherpa-onnx.aar
+          fi
+
+          # 3) Validate required model files exist and are non-empty
+          echo "Validated app/src/main/assets/kws/ contents:"
+          ls -lh app/src/main/assets/kws/
+          test -s app/src/main/assets/kws/tokens.txt
+          test -s app/src/main/assets/kws/keywords.txt
+          ls app/src/main/assets/kws/encoder*.onnx >/dev/null
+          ls app/src/main/assets/kws/decoder*.onnx >/dev/null
+          ls app/src/main/assets/kws/joiner*.onnx >/dev/null
+
       - name: Run unit tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon
 
