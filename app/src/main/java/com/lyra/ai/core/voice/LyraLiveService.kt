@@ -323,7 +323,12 @@ class LyraLiveService : Service() {
         audioManager.setMuted(false)
         refreshNotification(force = true)
 
-        val modelId = liveClient.discoverLiveModelId(apiKey, prefs.liveVoiceModelId).getOrElse { err ->
+        val resolution = liveClient.resolveWorkingLiveModel(
+            apiKey = apiKey,
+            preferredModelId = prefs.liveVoiceModelId,
+            voiceName = prefs.voiceName,
+            affectiveVoice = prefs.affectiveVoice
+        ).getOrElse { err ->
             releaseWakeLock()
             VoiceDiagnosticsLog.error("Service", "Model discovery failed: ${err.message}")
             updateSnapshot {
@@ -334,6 +339,14 @@ class LyraLiveService : Service() {
             }
             refreshNotification(force = true)
             return
+        }
+        val modelId = resolution.modelId
+        val apiVersion = resolution.apiVersion
+        if (resolution.switchedFromPreferred) {
+            VoiceDiagnosticsLog.warn(
+                "Service",
+                "'${resolution.preferredModelId}' unavailable — auto-switched to '$modelId' ($apiVersion)"
+            )
         }
 
         val memoryCtx = app.memoryStore.buildSystemMemoryContext()
@@ -548,7 +561,8 @@ class LyraLiveService : Service() {
             callbacks = callbacks,
             affectiveVoice = prefs.affectiveVoice,
             includeAffectiveField = prefs.affectiveVoice && useAffectiveField,
-            useSessionResumption = true
+            useSessionResumption = true,
+            apiVersion = apiVersion
         )
         activeLiveClient = liveClient
     }

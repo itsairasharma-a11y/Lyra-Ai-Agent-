@@ -133,4 +133,95 @@ class VoiceEngineUnitTest {
         engine.setSensitivity(0.60f)
         assertEquals(0.10f, engine.mappedThreshold(), 0.001f)
     }
+
+    @Test
+    fun `gemini live model parser handles pagination, 2_5 native audio, and heuristic names`() {
+        val json = """
+            {
+              "models": [
+                {
+                  "name": "models/gemini-2.5-flash-native-audio-preview-12-2025",
+                  "supportedGenerationMethods": ["bidiGenerateContent"]
+                },
+                {
+                  "name": "models/gemini-3.1-flash-live-preview",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.5-flash-preview-tts",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.0-flash-live-001",
+                  "supportedGenerationMethods": ["bidiGenerateContent"]
+                },
+                {
+                  "name": "models/text-embedding-004",
+                  "supportedGenerationMethods": ["embedContent"]
+                }
+              ],
+              "nextPageToken": "page_2_token"
+            }
+        """.trimIndent()
+
+        val page = GeminiLiveClient.parseLiveModelsPage(json)
+        assertEquals(5, page.totalScanned)
+        assertEquals("page_2_token", page.nextPageToken)
+        assertTrue("gemini-2.5-flash-native-audio-preview-12-2025" in page.liveModelIds)
+        assertTrue("gemini-3.1-flash-live-preview" in page.liveModelIds)
+        assertFalse("gemini-2.5-flash-preview-tts" in page.liveModelIds)
+        assertFalse("text-embedding-004" in page.liveModelIds)
+
+        val sorted = GeminiLiveClient.sortLiveModels(page.liveModelIds)
+        assertFalse("gemini-2.0-flash-live-001" in sorted)
+        assertTrue("gemini-2.5-flash-native-audio-preview-12-2025" in sorted)
+        assertEquals("gemini-3.1-flash-live-preview", sorted.first())
+    }
+
+    @Test
+    fun `gemini live candidate builder prioritizes preferred, cached, discovered, and official fallbacks`() {
+        val candidates = GeminiLiveClient.buildLiveCandidateModels(
+            preferredModelId = "gemini-3.8-live",
+            discovered = listOf("gemini-2.5-flash-native-audio-latest", "GEMINI-3.8-LIVE"),
+            cachedWorkingModelId = "gemini-3.1-flash-live-preview"
+        )
+        assertEquals("gemini-3.8-live", candidates[0])
+        assertEquals("gemini-3.1-flash-live-preview", candidates[1])
+        assertTrue("gemini-2.5-flash-native-audio-latest" in candidates)
+        assertTrue("gemini-2.5-flash-native-audio-preview-12-2025" in candidates)
+        // Deduplicated case-insensitively
+        assertEquals(candidates.size, candidates.map { it.lowercase() }.distinct().size)
+
+        // Even with empty REST discovery, fallbacks are populated
+        val emptyRestCandidates = GeminiLiveClient.buildLiveCandidateModels(
+            preferredModelId = GeminiLiveClient.AUTO_LIVE_MODEL,
+            discovered = emptyList()
+        )
+        assertTrue(emptyRestCandidates.size >= 4)
+        assertTrue("gemini-3.1-flash-live-preview" in emptyRestCandidates)
+    }
+
+    @Test
+    fun `gemini live narration setup configures AUDIO modality and voice without tools`() {
+        val client = GeminiLiveClient()
+        val setup = client.buildNarrationSetupMessage(
+            modelId = "gemini-2.5-flash-native-audio-preview-12-2025",
+            voiceName = "Aoede",
+            systemInstruction = "Speak warmly.",
+            includeAffectiveField = false
+        ).getJSONObject("setup")
+
+        assertEquals("models/gemini-2.5-flash-native-audio-preview-12-2025", setup.getString("model"))
+        val gen = setup.getJSONObject("generationConfig")
+        assertEquals("AUDIO", gen.getJSONArray("responseModalities").getString(0))
+        assertEquals(
+            "Aoede",
+            gen.getJSONObject("speechConfig")
+                .getJSONObject("voiceConfig")
+                .getJSONObject("prebuiltVoiceConfig")
+                .getString("voiceName")
+        )
+        assertFalse(gen.has("enableAffectiveDialog"))
+        assertFalse(setup.has("tools"))
+    }
 }

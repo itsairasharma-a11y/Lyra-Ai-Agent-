@@ -135,6 +135,7 @@ class SettingsViewModel(
     fun clearVoiceDiagnostics() {
         VoiceDiagnosticsLog.clear()
     }
+    suspend fun getGeminiKeyForPreview(): String = apiKeyStore.getGeminiKey().orEmpty()
     fun markOverlayTipShown() = viewModelScope.launch { prefsRepo.setOverlayTipShown(true) }
     fun setAffectiveVoice(enabled: Boolean) = viewModelScope.launch { prefsRepo.setAffectiveVoice(enabled) }
     fun setThinkingMode(enabled: Boolean) = viewModelScope.launch { prefsRepo.setThinkingMode(enabled) }
@@ -308,7 +309,11 @@ class SettingsViewModel(
                             availableModels = merged,
                             showModelsDialog = true,
                             isLiveModelsDialog = true,
-                            statusMessage = if (ids.isEmpty()) "Account list khaali — Gemini 3.8 Live options dikh rahe hain." else null
+                            statusMessage = if (ids.isEmpty()) {
+                                "Account REST list me live tag nahi dikha — 'Test Live WS' tap karo, app auto-probe karke working Live model connect kar legi."
+                            } else {
+                                "${ids.size} live models mile."
+                            }
                         )
                     }
                 },

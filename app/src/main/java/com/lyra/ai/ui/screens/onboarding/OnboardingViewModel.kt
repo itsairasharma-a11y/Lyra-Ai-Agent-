@@ -17,6 +17,19 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+import com.lyra.ai.core.data.LyraLanguage
+import com.lyra.ai.core.data.VoiceStylePreset
+import com.lyra.ai.core.voice.GeminiLiveClient
+
+data class NarrationVoiceConfig(
+    val liveVoiceModelId: String = GeminiLiveClient.DEFAULT_LIVE_MODEL,
+    val voiceName: String = "Aoede",
+    val voiceStyle: VoiceStylePreset = VoiceStylePreset.SOFT,
+    val speakingSpeed: Float = 1.0f,
+    val affectiveVoice: Boolean = true,
+    val language: LyraLanguage = LyraLanguage.HINGLISH
+)
+
 data class OnboardingUiState(
     val currentPage: Int = 0,
     val orbBurst: Boolean = false,
@@ -25,6 +38,7 @@ data class OnboardingUiState(
     val apiKeyInput: String = "",
     val savedKeyMasked: String? = null,
     val selectedModelId: String = GeminiClient.DEFAULT_MODEL,
+    val narrationVoice: NarrationVoiceConfig = NarrationVoiceConfig(),
     val isTestingKey: Boolean = false,
     val keyTestPassed: Boolean = false,
     val keyTestMessage: String? = null,
@@ -61,11 +75,21 @@ class OnboardingViewModel(
                     narrationMuted = prefs.narrationMuted,
                     userName = prefs.userName,
                     selectedModelId = GeminiClient.normalizeGeminiModel(prefs.selectedModelId),
-                    savedKeyMasked = apiKeyStore.getMaskedGeminiKey()
+                    savedKeyMasked = apiKeyStore.getMaskedGeminiKey(),
+                    narrationVoice = NarrationVoiceConfig(
+                        liveVoiceModelId = prefs.liveVoiceModelId,
+                        voiceName = prefs.voiceName,
+                        voiceStyle = prefs.voiceStyle,
+                        speakingSpeed = prefs.speakingSpeed,
+                        affectiveVoice = prefs.affectiveVoice,
+                        language = prefs.language
+                    )
                 )
             }
         }
     }
+
+    suspend fun getGeminiKeyForNarration(): String = apiKeyStore.getGeminiKey().orEmpty()
 
     fun triggerOrbBurst() {
         _uiState.update { it.copy(orbBurst = true) }

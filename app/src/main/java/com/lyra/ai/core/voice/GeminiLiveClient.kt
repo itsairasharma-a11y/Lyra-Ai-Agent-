@@ -2,6 +2,7 @@ package com.lyra.ai.core.voice
 
 import android.util.Base64
 import com.lyra.ai.core.data.PauseAfterSpeak
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +22,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
+import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -45,13 +47,21 @@ interface LiveSessionCallbacks {
     fun onDisconnected(reason: String, closeCode: Int = 0)
 }
 
+data class LiveModelResolution(
+    val modelId: String,
+    val apiVersion: String,
+    val rttMs: Long,
+    val switchedFromPreferred: Boolean,
+    val preferredModelId: String
+)
+
 /**
- * Gemini v1beta BidiGenerateContent WebSocket client.
+ * Gemini BidiGenerateContent WebSocket client (`v1beta` with `v1alpha` fallback).
  * - Authenticates via `x-goog-api-key` header ONLY (never URL params).
- * - Dynamically resolves a Live-capable model from `models.list`.
- * - Supports affective dialog, input+output transcription, session resumption handles,
- *   manual activityStart/activityEnd signaling (for PauseAfterSpeak.OFF / Push-to-Talk),
- *   and a real WebSocket handshake diagnostic test.
+ * - Paginates `models.list` (`pageSize=1000` + `nextPageToken`) across `v1beta` and `v1alpha`.
+ * - Preserves `gemini-2.5-flash-native-audio-*` and `gemini-live-*` models (never drops 2.5 series).
+ * - Probes real WebSocket handshakes across candidates when REST metadata is missing or preferred ID is unavailable.
+ * - Supports one-shot human-like 24 kHz PCM16 narration (`streamNarration24k`) for onboarding & voice previews.
  */
 class GeminiLiveClient(
     private val okHttpClient: OkHttpClient = defaultClient()
@@ -72,89 +82,196 @@ class GeminiLiveClient(
         sessionResumptionHandle = null
     }
 
+    /**
+     * Paginates `v1beta/models` (and falls back to `v1alpha/models` if 0 live models are advertised).
+     * Returns emptyList() cleanly if the key is valid but REST metadata omits live tags — callers then probe WS directly.
+     */
     suspend fun listLiveModels(apiKey: String): Result<List<String>> = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Gemini API key missing hai."))
         }
-        val req = Request.Builder()
-            .url("https://generativelanguage.googleapis.com/v1beta/models")
-            .addHeader("x-goog-api-key", cleanKey)
-            .get()
-            .build()
 
-        runCatching {
-            okHttpClient.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (resp.code !in 200..299) {
-                    error(friendlyHttpError(resp.code, body))
-                }
-                val models = JSONObject(body).optJSONArray("models") ?: JSONArray()
-                val liveModels = mutableListOf<String>()
-                for (i in 0 until models.length()) {
-                    val m = models.getJSONObject(i)
-                    val methods = m.optJSONArray("supportedGenerationMethods") ?: JSONArray()
-                    var supportsBidi = false
-                    for (j in 0 until methods.length()) {
-                        if (methods.optString(j).equals("bidiGenerateContent", ignoreCase = true)) {
-                            supportsBidi = true
-                            break
-                        }
-                    }
-                    if (supportsBidi) {
-                        val id = m.optString("name", "").removePrefix("models/")
-                        if (id.isNotBlank()) liveModels.add(id)
-                    }
-                }
-                val modernLive = liveModels.filterNot {
-                    val lower = it.lowercase()
-                    lower.startsWith("gemini-1") || lower.startsWith("gemini-2")
-                }
-                val source = modernLive.ifEmpty { liveModels }
-                source.distinct().sortedBy { id ->
-                    when {
-                        id.equals("gemini-3.8-live", ignoreCase = true) -> 0
-                        id.contains("3.8-live-extended-thinking", ignoreCase = true) -> 1
-                        id.contains("3.8-live", ignoreCase = true) -> 2
-                        id.contains("3.5-flash-live", ignoreCase = true) -> 3
-                        id.contains("3.1-flash-live", ignoreCase = true) -> 4
-                        id.contains("3-flash-live", ignoreCase = true) -> 5
-                        id.contains("flash", ignoreCase = true) -> 6
-                        else -> 7
-                    }
-                }
+        val betaRes = fetchLiveModelsForVersion(cleanKey, API_V1_BETA)
+        if (betaRes.isFailure) {
+            val err = betaRes.exceptionOrNull()
+            // Fail immediately on auth/network issues; fall back to v1alpha only if v1beta returned empty/404.
+            val msg = err?.message.orEmpty()
+            if (msg.contains("API key galat", ignoreCase = true) ||
+                msg.contains("Internet connection", ignoreCase = true)
+            ) {
+                return@withContext Result.failure(err ?: IllegalStateException("Models fetch fail hua."))
             }
+        }
+
+        val betaModels = betaRes.getOrDefault(emptyList())
+        if (betaModels.isNotEmpty()) {
+            val sorted = sortLiveModels(betaModels)
+            VoiceDiagnosticsLog.info("GeminiLive", "v1beta live models found (${sorted.size}): ${sorted.take(6).joinToString()}")
+            return@withContext Result.success(sorted)
+        }
+
+        val alphaRes = fetchLiveModelsForVersion(cleanKey, API_V1_ALPHA)
+        if (alphaRes.isFailure && betaRes.isFailure) {
+            return@withContext Result.failure(alphaRes.exceptionOrNull() ?: betaRes.exceptionOrNull()!!)
+        }
+        val alphaModels = alphaRes.getOrDefault(emptyList())
+        val sorted = sortLiveModels(alphaModels)
+        VoiceDiagnosticsLog.info(
+            "GeminiLive",
+            if (sorted.isNotEmpty()) "v1alpha live models found (${sorted.size}): ${sorted.take(6).joinToString()}"
+            else "REST metadata returned 0 live models — direct WS probing will be used."
+        )
+        Result.success(sorted)
+    }
+
+    private fun fetchLiveModelsForVersion(cleanKey: String, apiVersion: String): Result<List<String>> {
+        val collected = linkedSetOf<String>()
+        var pageToken: String? = null
+        var scannedCount = 0
+
+        return runCatching {
+            repeat(MAX_MODEL_PAGES) {
+                val baseUrl = "https://generativelanguage.googleapis.com/$apiVersion/models?pageSize=1000"
+                val url = if (!pageToken.isNullOrBlank()) {
+                    "$baseUrl&pageToken=${URLEncoder.encode(pageToken, "UTF-8")}"
+                } else {
+                    baseUrl
+                }
+                val req = Request.Builder()
+                    .url(url)
+                    .addHeader("x-goog-api-key", cleanKey)
+                    .get()
+                    .build()
+
+                okHttpClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (resp.code !in 200..299) {
+                        error(friendlyHttpError(resp.code, body))
+                    }
+                    val page = parseLiveModelsPage(body)
+                    scannedCount += page.totalScanned
+                    collected.addAll(page.liveModelIds)
+                    pageToken = page.nextPageToken
+                }
+                if (pageToken.isNullOrBlank()) return@repeat
+            }
+            VoiceDiagnosticsLog.info(
+                "GeminiLive",
+                "Scanned $scannedCount models on $apiVersion -> ${collected.size} live candidates"
+            )
+            collected.toList()
         }.recoverCatching { err ->
             throw IllegalStateException(friendlyThrowableError(err))
         }
+    }
+
+    /**
+     * Resolves a genuinely working Live model + API version by performing real WebSocket handshakes.
+     * Never hard-fails simply because REST `models.list` omitted `"bidiGenerateContent"`.
+     */
+    suspend fun resolveWorkingLiveModel(
+        apiKey: String,
+        preferredModelId: String = DEFAULT_LIVE_MODEL,
+        voiceName: String = "Aoede",
+        affectiveVoice: Boolean = true
+    ): Result<LiveModelResolution> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Google Gemini API key missing hai."))
+        }
+        val cleanPref = preferredModelId.trim().removePrefix("models/")
+
+        val discoveredRes = listLiveModels(cleanKey)
+        if (discoveredRes.isFailure) {
+            val errMsg = discoveredRes.exceptionOrNull()?.message.orEmpty()
+            // Bail out fast on bad API key or offline network
+            if (errMsg.contains("API key galat", ignoreCase = true) ||
+                errMsg.contains("Internet connection", ignoreCase = true)
+            ) {
+                return@withContext Result.failure(discoveredRes.exceptionOrNull()!!)
+            }
+        }
+        val discovered = discoveredRes.getOrDefault(emptyList())
+        val candidates = buildLiveCandidateModels(
+            preferredModelId = cleanPref,
+            discovered = discovered,
+            cachedWorkingModelId = lastVerifiedModelId
+        ).take(MAX_WS_PROBE_CANDIDATES)
+
+        val attemptErrors = mutableListOf<String>()
+        val preferredVersions = if (lastVerifiedApiVersion == API_V1_ALPHA) {
+            listOf(API_V1_ALPHA, API_V1_BETA)
+        } else {
+            listOf(API_V1_BETA, API_V1_ALPHA)
+        }
+
+        for (candidate in candidates) {
+            for (apiVersion in preferredVersions) {
+                val probe = probeSingleCandidate(
+                    cleanKey = cleanKey,
+                    modelId = candidate,
+                    apiVersion = apiVersion,
+                    voiceName = voiceName,
+                    affectiveVoice = affectiveVoice,
+                    timeoutMs = PROBE_TIMEOUT_MS
+                )
+                probe.onSuccess { rttMs ->
+                    lastVerifiedModelId = candidate
+                    lastVerifiedApiVersion = apiVersion
+                    val switched = cleanPref.isNotBlank() &&
+                        !cleanPref.equals(AUTO_LIVE_MODEL, ignoreCase = true) &&
+                        !cleanPref.equals(candidate, ignoreCase = true)
+                    VoiceDiagnosticsLog.info(
+                        "GeminiLive",
+                        "Resolved Live model: $candidate ($apiVersion, ${rttMs}ms, switched=$switched)"
+                    )
+                    return@withContext Result.success(
+                        LiveModelResolution(
+                            modelId = candidate,
+                            apiVersion = apiVersion,
+                            rttMs = rttMs,
+                            switchedFromPreferred = switched,
+                            preferredModelId = cleanPref
+                        )
+                    )
+                }.onFailure { err ->
+                    val msg = err.message.orEmpty()
+                    attemptErrors.add("$candidate[$apiVersion]: ${msg.take(70)}")
+                    // If auth/quota/network failed, stop hammering remaining candidates
+                    if (msg.contains("API key galat", ignoreCase = true) ||
+                        msg.contains("Internet connection", ignoreCase = true) ||
+                        msg.contains("Quota ya rate limit", ignoreCase = true)
+                    ) {
+                        return@withContext Result.failure(err)
+                    }
+                }
+            }
+        }
+
+        val detail = if (attemptErrors.isNotEmpty()) {
+            attemptErrors.take(4).joinToString(" | ")
+        } else {
+            "Koi candidate handshake pass nahi hua."
+        }
+        val finalMsg = "Account pe koi working Gemini Live (BidiGenerateContent) model connect nahi hua. " +
+            "Details: $detail"
+        VoiceDiagnosticsLog.error("GeminiLive", finalMsg)
+        Result.failure(IllegalStateException(finalMsg))
     }
 
     suspend fun discoverLiveModelId(
         apiKey: String,
         preferredModelId: String = DEFAULT_LIVE_MODEL
     ): Result<String> = withContext(Dispatchers.IO) {
-        val cleanPref = preferredModelId.trim().removePrefix("models/")
-        val liveModelsResult = listLiveModels(apiKey)
-        liveModelsResult.mapCatching { liveModels ->
-            if (liveModels.isEmpty()) {
-                error("Account me koi Live (bidiGenerateContent) model available nahi mila.")
-            }
-            if (cleanPref.isNotBlank() && !cleanPref.equals(AUTO_LIVE_MODEL, ignoreCase = true)) {
-                liveModels.firstOrNull { it.equals(cleanPref, ignoreCase = true) }
-                    ?.let { return@mapCatching it }
-            }
-            liveModels.firstOrNull { it.equals("gemini-3.8-live", ignoreCase = true) }
-                ?: liveModels.firstOrNull { it.contains("3.8-live", ignoreCase = true) }
-                ?: liveModels.firstOrNull { it.contains("3.5-flash-live", ignoreCase = true) }
-                ?: liveModels.firstOrNull { it.contains("3.1-flash-live", ignoreCase = true) }
-                ?: liveModels.firstOrNull { it.contains("flash", ignoreCase = true) }
-                ?: liveModels.first()
-        }
+        resolveWorkingLiveModel(
+            apiKey = apiKey,
+            preferredModelId = preferredModelId
+        ).map { it.modelId }
     }
 
     /**
-     * Performs a real BidiGenerateContent WebSocket handshake test (resolves model, sends minimal setup,
-     * waits for `setupComplete`, then closes cleanly).
+     * Performs a real BidiGenerateContent WebSocket handshake test across candidates & endpoints.
      */
     suspend fun testLiveConnection(
         apiKey: String,
@@ -162,17 +279,36 @@ class GeminiLiveClient(
         voiceName: String = "Aoede",
         affectiveVoice: Boolean = true
     ): Result<String> = withContext(Dispatchers.IO) {
-        val cleanKey = apiKey.trim()
-        if (cleanKey.isEmpty()) {
-            return@withContext Result.failure(IllegalArgumentException("Google Gemini API key missing hai."))
+        resolveWorkingLiveModel(
+            apiKey = apiKey,
+            preferredModelId = preferredModelId,
+            voiceName = voiceName,
+            affectiveVoice = affectiveVoice
+        ).map { res ->
+            if (res.switchedFromPreferred) {
+                "Live WS OK (${res.modelId} · ${res.apiVersion} · ${res.rttMs}ms) — '${res.preferredModelId}' available nahi tha, auto-switched."
+            } else {
+                "Live WS OK (${res.modelId} · ${res.apiVersion} · ${res.rttMs}ms)"
+            }
+        }.onSuccess {
+            VoiceDiagnosticsLog.info("GeminiLive", "WS probe OK: $it")
+        }.onFailure {
+            VoiceDiagnosticsLog.error("GeminiLive", "WS probe failed: ${it.message}")
         }
-        val modelId = discoverLiveModelId(cleanKey, preferredModelId).getOrElse {
-            return@withContext Result.failure(it)
-        }
+    }
+
+    private suspend fun probeSingleCandidate(
+        cleanKey: String,
+        modelId: String,
+        apiVersion: String,
+        voiceName: String,
+        affectiveVoice: Boolean,
+        timeoutMs: Long
+    ): Result<Long> {
         val startMs = System.currentTimeMillis()
-        val outcome = CompletableDeferred<Result<String>>()
+        val outcome = CompletableDeferred<Result<Long>>()
         val request = Request.Builder()
-            .url(WS_ENDPOINT)
+            .url(wsEndpointFor(apiVersion))
             .addHeader("x-goog-api-key", cleanKey)
             .build()
 
@@ -191,11 +327,11 @@ class GeminiLiveClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                handleProbeMessage(webSocket, text, modelId, startMs, outcome)
+                handleProbeMessage(webSocket, text, startMs, outcome)
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                handleProbeMessage(webSocket, bytes.utf8(), modelId, startMs, outcome)
+                handleProbeMessage(webSocket, bytes.utf8(), startMs, outcome)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -213,23 +349,17 @@ class GeminiLiveClient(
             }
         })
 
-        val res = withTimeoutOrNull(SETUP_TIMEOUT_MS) { outcome.await() }
-            ?: Result.failure(IllegalStateException("Live WebSocket handshake timeout ($modelId)."))
+        val res = withTimeoutOrNull(timeoutMs) { outcome.await() }
+            ?: Result.failure(IllegalStateException("Handshake timeout ($modelId @ $apiVersion)"))
         runCatching { ws.close(1000, "Probe complete") }
-        res.onSuccess {
-            VoiceDiagnosticsLog.info("GeminiLive", "WS probe OK: $it")
-        }.onFailure {
-            VoiceDiagnosticsLog.error("GeminiLive", "WS probe failed: ${it.message}")
-        }
-        res
+        return res
     }
 
     private fun handleProbeMessage(
         ws: WebSocket,
         raw: String,
-        modelId: String,
         startMs: Long,
-        outcome: CompletableDeferred<Result<String>>
+        outcome: CompletableDeferred<Result<Long>>
     ) {
         if (outcome.isCompleted) return
         val json = runCatching { JSONObject(raw) }.getOrNull() ?: return
@@ -242,9 +372,273 @@ class GeminiLiveClient(
             return
         }
         if (json.has("setupComplete")) {
-            val rtt = System.currentTimeMillis() - startMs
-            outcome.complete(Result.success("Live WS OK ($modelId · ${rtt}ms)"))
+            val rtt = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            outcome.complete(Result.success(rtt))
             ws.close(1000, "Probe OK")
+        }
+    }
+
+    /**
+     * One-shot human-like voice narration over Gemini Live WebSocket.
+     * Streams 24 kHz mono PCM16 chunks in real time directly to `onAudioChunk24k`.
+     * Returns `Result.success(modelId)` when at least one audio chunk was received.
+     */
+    suspend fun streamNarration24k(
+        apiKey: String,
+        preferredModelId: String = DEFAULT_LIVE_MODEL,
+        voiceName: String = "Aoede",
+        text: String,
+        stylePrompt: String = "Speak warmly, expressively, and naturally like a helpful human friend.",
+        affectiveVoice: Boolean = true,
+        speakingSpeed: Float = 1.0f,
+        onAudioChunk24k: (ByteArray) -> Unit
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        val cleanText = text.trim()
+        if (cleanKey.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Gemini API key missing hai."))
+        }
+        if (cleanText.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Narration text empty hai."))
+        }
+
+        val cleanPref = preferredModelId.trim().removePrefix("models/")
+        val cached = lastVerifiedModelId
+        val candidates = buildLiveCandidateModels(
+            preferredModelId = cleanPref,
+            discovered = emptyList(),
+            cachedWorkingModelId = cached
+        ).let { base ->
+            // Prefer cached verified model first for instant narration start
+            if (!cached.isNullOrBlank()) {
+                (listOf(cached) + base).distinctBy { it.lowercase() }
+            } else {
+                base
+            }
+        }.take(6)
+
+        val apiVersions = if (lastVerifiedApiVersion == API_V1_ALPHA) {
+            listOf(API_V1_ALPHA, API_V1_BETA)
+        } else {
+            listOf(API_V1_BETA, API_V1_ALPHA)
+        }
+
+        var lastError: Throwable = IllegalStateException("Live narration connect nahi hua.")
+        for (modelId in candidates) {
+            for (apiVersion in apiVersions) {
+                var includeAffective = affectiveVoice
+                repeat(2) { attempt ->
+                    val res = streamSingleNarrationAttempt(
+                        cleanKey = cleanKey,
+                        modelId = modelId,
+                        apiVersion = apiVersion,
+                        voiceName = voiceName,
+                        text = cleanText,
+                        stylePrompt = stylePrompt,
+                        affectiveVoice = affectiveVoice,
+                        includeAffectiveField = includeAffective,
+                        speakingSpeed = speakingSpeed,
+                        onAudioChunk24k = onAudioChunk24k
+                    )
+                    if (res.isSuccess) {
+                        lastVerifiedModelId = modelId
+                        lastVerifiedApiVersion = apiVersion
+                        return@withContext Result.success(modelId)
+                    }
+                    val err = res.exceptionOrNull() ?: lastError
+                    if (err is CancellationException) throw err
+                    lastError = err
+                    val msg = err.message.orEmpty()
+                    if (msg.contains("API key galat", ignoreCase = true) ||
+                        msg.contains("Internet connection", ignoreCase = true) ||
+                        msg.contains("Quota ya rate limit", ignoreCase = true)
+                    ) {
+                        return@withContext Result.failure(err)
+                    }
+                    // Retry same model once without `enableAffectiveDialog` if rejected with 1007
+                    if (attempt == 0 && includeAffective && msg.contains("1007")) {
+                        includeAffective = false
+                    } else {
+                        return@repeat
+                    }
+                }
+            }
+        }
+        Result.failure(lastError)
+    }
+
+    private suspend fun streamSingleNarrationAttempt(
+        cleanKey: String,
+        modelId: String,
+        apiVersion: String,
+        voiceName: String,
+        text: String,
+        stylePrompt: String,
+        affectiveVoice: Boolean,
+        includeAffectiveField: Boolean,
+        speakingSpeed: Float,
+        onAudioChunk24k: (ByteArray) -> Unit
+    ): Result<Unit> {
+        val done = CompletableDeferred<Result<Unit>>()
+        val gotAudio = AtomicBoolean(false)
+        val promptSent = AtomicBoolean(false)
+        val speedNote = when {
+            speakingSpeed <= 0.85f -> "Speak slightly slower with calm, clear pauses."
+            speakingSpeed >= 1.2f -> "Speak briskly and energetically."
+            else -> "Speak at a natural conversational pace."
+        }
+        val sysInstruction = buildString {
+            append("You are LYRA, a warm, human-sounding personal assistant on Android. ")
+            append(stylePrompt).append(' ')
+            append(speedNote).append(' ')
+            if (affectiveVoice) {
+                append("Use rich, natural, empathetic human intonation—not robotic. ")
+            }
+            append("Read ONLY the exact sentence provided by the user aloud with no extra intro or outro words.")
+        }
+
+        val request = Request.Builder()
+            .url(wsEndpointFor(apiVersion))
+            .addHeader("x-goog-api-key", cleanKey)
+            .build()
+
+        val ws = okHttpClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                val setup = buildNarrationSetupMessage(
+                    modelId = modelId,
+                    voiceName = voiceName,
+                    systemInstruction = sysInstruction,
+                    includeAffectiveField = includeAffectiveField
+                )
+                webSocket.send(setup.toString())
+            }
+
+            override fun onMessage(webSocket: WebSocket, textMsg: String) {
+                handleNarrationMessage(
+                    ws = webSocket,
+                    raw = textMsg,
+                    narrationText = text,
+                    promptSent = promptSent,
+                    gotAudio = gotAudio,
+                    done = done,
+                    onAudioChunk24k = onAudioChunk24k
+                )
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                handleNarrationMessage(
+                    ws = webSocket,
+                    raw = bytes.utf8(),
+                    narrationText = text,
+                    promptSent = promptSent,
+                    gotAudio = gotAudio,
+                    done = done,
+                    onAudioChunk24k = onAudioChunk24k
+                )
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (!done.isCompleted) {
+                    val code = response?.code
+                    val msg = if (code != null) friendlyHttpError(code, "") else friendlyThrowableError(t)
+                    done.complete(Result.failure(IllegalStateException(msg)))
+                }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (!done.isCompleted) {
+                    if (gotAudio.get()) {
+                        done.complete(Result.success(Unit))
+                    } else {
+                        done.complete(Result.failure(IllegalStateException("WS $code: ${friendlyCloseReason(code, reason)}")))
+                    }
+                }
+            }
+        })
+
+        return try {
+            val result = withTimeoutOrNull(NARRATION_TIMEOUT_MS) { done.await() }
+                ?: if (gotAudio.get()) Result.success(Unit)
+                else Result.failure(IllegalStateException("Narration timeout ($modelId @ $apiVersion)"))
+            result
+        } catch (ce: CancellationException) {
+            runCatching { ws.close(1000, "Narration cancelled") }
+            throw ce
+        } finally {
+            runCatching { ws.close(1000, "Narration done") }
+        }
+    }
+
+    private fun handleNarrationMessage(
+        ws: WebSocket,
+        raw: String,
+        narrationText: String,
+        promptSent: AtomicBoolean,
+        gotAudio: AtomicBoolean,
+        done: CompletableDeferred<Result<Unit>>,
+        onAudioChunk24k: (ByteArray) -> Unit
+    ) {
+        if (done.isCompleted) return
+        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return
+
+        val errObj = root.optJSONObject("error")
+        if (errObj != null) {
+            val code = errObj.optInt("code", 0)
+            val msg = errObj.optString("message", "").ifBlank { "Live narration error" }
+            done.complete(Result.failure(IllegalStateException(if (code > 0) "$code: ${friendlyHttpError(code, raw)}" else msg)))
+            ws.close(1000, "Narration error")
+            return
+        }
+
+        if (root.has("setupComplete") && promptSent.compareAndSet(false, true)) {
+            val clientTurn = JSONObject().put(
+                "clientContent",
+                JSONObject()
+                    .put(
+                        "turns",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("role", "user")
+                                .put(
+                                    "parts",
+                                    JSONArray().put(
+                                        JSONObject().put(
+                                            "text",
+                                            "Read this exact line aloud naturally in a warm human voice, without adding any extra words:\n$narrationText"
+                                        )
+                                    )
+                                )
+                        )
+                    )
+                    .put("turnComplete", true)
+            )
+            ws.send(clientTurn.toString())
+            return
+        }
+
+        val serverContent = root.optJSONObject("serverContent") ?: return
+        val parts = serverContent.optJSONObject("modelTurn")?.optJSONArray("parts")
+        if (parts != null) {
+            for (i in 0 until parts.length()) {
+                val inline = parts.getJSONObject(i).optJSONObject("inlineData") ?: continue
+                val mime = inline.optString("mimeType", "")
+                val data = inline.optString("data", "")
+                if (mime.startsWith("audio/pcm") && data.isNotEmpty()) {
+                    val bytes = Base64.decode(data, Base64.DEFAULT)
+                    if (bytes.isNotEmpty()) {
+                        gotAudio.set(true)
+                        onAudioChunk24k(bytes)
+                    }
+                }
+            }
+        }
+        if (serverContent.optBoolean("turnComplete", false)) {
+            if (gotAudio.get()) {
+                done.complete(Result.success(Unit))
+            } else {
+                done.complete(Result.failure(IllegalStateException("Live model ne audio return nahi kiya.")))
+            }
+            ws.close(1000, "Narration complete")
         }
     }
 
@@ -259,12 +653,13 @@ class GeminiLiveClient(
         callbacks: LiveSessionCallbacks,
         affectiveVoice: Boolean = true,
         includeAffectiveField: Boolean = affectiveVoice,
-        useSessionResumption: Boolean = true
+        useSessionResumption: Boolean = true,
+        apiVersion: String = lastVerifiedApiVersion
     ) {
         disconnect("Reconnecting")
         val cleanKey = apiKey.trim()
         val request = Request.Builder()
-            .url(WS_ENDPOINT)
+            .url(wsEndpointFor(apiVersion))
             .addHeader("x-goog-api-key", cleanKey)
             .build()
 
@@ -275,7 +670,7 @@ class GeminiLiveClient(
         val handle = if (useSessionResumption) sessionResumptionHandle else null
         VoiceDiagnosticsLog.info(
             "GeminiLive",
-            "Connecting $modelId (voice=$voiceName, affective=$affectiveVoice, resume=${handle != null})"
+            "Connecting $modelId ($apiVersion, voice=$voiceName, affective=$affectiveVoice, resume=${handle != null})"
         )
 
         val createdWs = okHttpClient.newWebSocket(request, object : WebSocketListener() {
@@ -364,9 +759,6 @@ class GeminiLiveClient(
         ws.send(payload.toString())
     }
 
-    /**
-     * Manual turn-start signal used when PauseAfterSpeak.OFF / Push-to-Talk mode is active.
-     */
     fun sendActivityStart(): Boolean {
         val ws = webSocket ?: return false
         if (!setupComplete.get()) return false
@@ -378,9 +770,6 @@ class GeminiLiveClient(
         return runCatching { ws.send(payload.toString()) }.getOrDefault(false)
     }
 
-    /**
-     * Manual turn-end signal used when PauseAfterSpeak.OFF / Push-to-Talk mode is active.
-     */
     fun sendActivityEnd(): Boolean {
         val ws = webSocket ?: return false
         if (!setupComplete.get()) return false
@@ -544,7 +933,6 @@ class GeminiLiveClient(
             return
         }
 
-        // Capture session resumption handle when server rotates state
         root.optJSONObject("sessionResumptionUpdate")?.let { upd ->
             val resumable = upd.optBoolean("resumable", true)
             val newHandle = upd.optString("newHandle", "").trim()
@@ -646,6 +1034,41 @@ class GeminiLiveClient(
         if (serverContent.optBoolean("turnComplete", false)) {
             callbacks.onTurnComplete()
         }
+    }
+
+    internal fun buildNarrationSetupMessage(
+        modelId: String,
+        voiceName: String,
+        systemInstruction: String,
+        includeAffectiveField: Boolean = false
+    ): JSONObject {
+        val fullModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
+        val genConfig = JSONObject()
+            .put("responseModalities", JSONArray().put("AUDIO"))
+            .put(
+                "speechConfig",
+                JSONObject().put(
+                    "voiceConfig",
+                    JSONObject().put(
+                        "prebuiltVoiceConfig",
+                        JSONObject().put("voiceName", voiceName.ifBlank { "Aoede" })
+                    )
+                )
+            )
+        if (includeAffectiveField) {
+            genConfig.put("enableAffectiveDialog", true)
+        }
+        val setupObj = JSONObject()
+            .put("model", fullModel)
+            .put("generationConfig", genConfig)
+            .put(
+                "systemInstruction",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("text", systemInstruction))
+                )
+            )
+        return JSONObject().put("setup", setupObj)
     }
 
     internal fun buildSetupMessage(
@@ -782,13 +1205,146 @@ class GeminiLiveClient(
     }
 
     companion object {
-        private const val WS_ENDPOINT =
-            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        const val API_V1_BETA = "v1beta"
+        const val API_V1_ALPHA = "v1alpha"
         private const val SETUP_TIMEOUT_MS = 15_000L
+        private const val PROBE_TIMEOUT_MS = 6_500L
+        private const val NARRATION_TIMEOUT_MS = 16_000L
+        private const val MAX_MODEL_PAGES = 5
+        private const val MAX_WS_PROBE_CANDIDATES = 8
+
         const val GO_AWAY_CODE = 1001
         const val IDLE_SLEEP_TIMEOUT_MS = 120_000L // 2 minutes
         const val AUTO_LIVE_MODEL = "auto"
         const val DEFAULT_LIVE_MODEL = "gemini-3.8-live"
+
+        @Volatile
+        internal var lastVerifiedModelId: String? = null
+
+        @Volatile
+        internal var lastVerifiedApiVersion: String = API_V1_BETA
+
+        internal fun wsEndpointFor(apiVersion: String): String =
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.$apiVersion.GenerativeService.BidiGenerateContent"
+
+        internal data class ParsedLiveModelsPage(
+            val liveModelIds: List<String>,
+            val nextPageToken: String?,
+            val totalScanned: Int
+        )
+
+        /**
+         * Parses one page of `models.list` JSON. Matches explicit `bidiGenerateContent` OR known
+         * native-audio/live model names, while never dropping `gemini-2.5-*` models.
+         */
+        internal fun parseLiveModelsPage(body: String): ParsedLiveModelsPage {
+            val root = runCatching { JSONObject(body) }.getOrNull()
+                ?: return ParsedLiveModelsPage(emptyList(), null, 0)
+            val models = root.optJSONArray("models") ?: JSONArray()
+            val explicitBidi = mutableListOf<String>()
+            val nameHeuristic = mutableListOf<String>()
+
+            for (i in 0 until models.length()) {
+                val m = models.optJSONObject(i) ?: continue
+                val id = m.optString("name", "").removePrefix("models/").trim()
+                if (id.isEmpty()) continue
+                val lower = id.lowercase()
+                val methods = m.optJSONArray("supportedGenerationMethods") ?: JSONArray()
+                var supportsBidi = false
+                for (j in 0 until methods.length()) {
+                    if (methods.optString(j).equals("bidiGenerateContent", ignoreCase = true)) {
+                        supportsBidi = true
+                        break
+                    }
+                }
+                val looksLive = lower.contains("native-audio") ||
+                    lower.contains("-live") ||
+                    lower.contains("live-") ||
+                    lower.startsWith("gemini-live")
+
+                if (supportsBidi) {
+                    explicitBidi.add(id)
+                } else if (looksLive && !lower.contains("tts") && !lower.contains("embedding")) {
+                    nameHeuristic.add(id)
+                }
+            }
+
+            val combined = (explicitBidi + nameHeuristic).distinctBy { it.lowercase() }
+            val nextToken = root.optString("nextPageToken", "").trim().takeIf { it.isNotEmpty() }
+            return ParsedLiveModelsPage(
+                liveModelIds = combined,
+                nextPageToken = nextToken,
+                totalScanned = models.length()
+            )
+        }
+
+        internal fun sortLiveModels(models: List<String>): List<String> {
+            val distinct = models.distinctBy { it.lowercase() }
+            val nonDeprecated = distinct.filterNot { id ->
+                val lower = id.lowercase()
+                lower.startsWith("gemini-1") || lower == "gemini-2.0-flash-live-001"
+            }
+            val source = nonDeprecated.ifEmpty { distinct }
+            return source.sortedBy { id -> liveModelPriority(id) }
+        }
+
+        private fun liveModelPriority(id: String): Int {
+            val lower = id.lowercase()
+            return when {
+                lower == "gemini-3.8-live" -> 0
+                lower.contains("3.8-live-extended-thinking") -> 1
+                lower.contains("3.8-live") -> 2
+                lower.contains("3.5-flash-live") -> 3
+                lower.contains("3.1-flash-live-preview") -> 4
+                lower.contains("3.1-flash-live") -> 5
+                lower.contains("3-flash-live") -> 6
+                lower.contains("4-live") -> 7
+                lower == "gemini-2.5-flash-native-audio-preview-12-2025" -> 8
+                lower == "gemini-2.5-flash-native-audio-latest" -> 9
+                lower.contains("2.5-flash-native-audio") -> 10
+                lower.contains("live-2.5-flash-native-audio") -> 11
+                lower.contains("live-2.5") -> 12
+                lower.contains("native-audio") -> 13
+                lower == "gemini-live-1" -> 14
+                lower.contains("flash") -> 15
+                else -> 16
+            }
+        }
+
+        internal fun buildLiveCandidateModels(
+            preferredModelId: String,
+            discovered: List<String>,
+            cachedWorkingModelId: String? = null
+        ): List<String> {
+            val cleanPref = preferredModelId.trim().removePrefix("models/")
+            val ordered = mutableListOf<String>()
+            if (cleanPref.isNotBlank() && !cleanPref.equals(AUTO_LIVE_MODEL, ignoreCase = true)) {
+                ordered.add(cleanPref)
+            }
+            if (!cachedWorkingModelId.isNullOrBlank()) {
+                ordered.add(cachedWorkingModelId)
+            }
+            ordered.addAll(sortLiveModels(discovered))
+            ordered.addAll(KNOWN_LIVE_FALLBACKS)
+            return ordered
+                .map { it.trim().removePrefix("models/") }
+                .filter { it.isNotBlank() }
+                .distinctBy { it.lowercase() }
+        }
+
+        /**
+         * Official + requested Live model fallback chain used whenever REST metadata is empty or a selected ID is unavailable.
+         */
+        val KNOWN_LIVE_FALLBACKS = listOf(
+            "gemini-3.8-live",
+            "gemini-3.1-flash-live-preview",
+            "gemini-2.5-flash-native-audio-preview-12-2025",
+            "gemini-2.5-flash-native-audio-latest",
+            "gemini-live-2.5-flash-native-audio",
+            "gemini-live-2.5-flash-preview-native-audio-09-2025",
+            "gemini-live-1",
+            "gemini-4-live"
+        )
 
         data class LiveVoiceModelOption(
             val id: String,
@@ -802,12 +1358,12 @@ class GeminiLiveClient(
         )
 
         val LIVE_VOICE_MODELS = listOf(
-            LiveVoiceModelOption("gemini-3.8-live", "3.8 Live ★", "Flagship · Native Audio"),
-            LiveVoiceModelOption("gemini-3.8-live-extended-thinking", "3.8 Thinking", "Deep Reasoning Live"),
+            LiveVoiceModelOption("gemini-3.8-live", "3.8 Live ★", "Auto-fallback if N/A"),
+            LiveVoiceModelOption("gemini-3.1-flash-live-preview", "3.1 Flash Live", "Official Live Preview"),
+            LiveVoiceModelOption("gemini-2.5-flash-native-audio-preview-12-2025", "2.5 Native Audio", "Stable Human Voice"),
+            LiveVoiceModelOption("gemini-2.5-flash-native-audio-latest", "2.5 Native Latest", "Official Live Alias"),
             LiveVoiceModelOption("gemini-3.5-flash-live", "3.5 Flash Live", "Fast Real-Time Audio"),
-            LiveVoiceModelOption("gemini-3.1-flash-live-preview", "3.1 Flash Live", "Low-Latency Preview"),
-            LiveVoiceModelOption("gemini-3-flash-live", "3 Flash Live", "Balanced Live Audio"),
-            LiveVoiceModelOption(AUTO_LIVE_MODEL, "Auto (Latest)", "models.list se best choose")
+            LiveVoiceModelOption(AUTO_LIVE_MODEL, "Auto (Best Live)", "Probe & pick working")
         )
 
         val LIVE_VOICES = listOf(

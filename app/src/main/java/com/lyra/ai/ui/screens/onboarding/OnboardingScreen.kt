@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import android.speech.tts.TextToSpeech
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -101,8 +100,8 @@ import com.lyra.ai.ui.theme.LyraBlueEnd
 import com.lyra.ai.ui.theme.LyraBlueStart
 import com.lyra.ai.ui.theme.LyraErrorRed
 import com.lyra.ai.ui.theme.LyraSuccessGreen
+import com.lyra.ai.core.voice.LiveNarrationPlayer
 import com.lyra.ai.ui.theme.LyraYellowBadge
-import java.util.Locale
 
 @Composable
 fun OnboardingScreen(
@@ -112,29 +111,18 @@ fun OnboardingScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
-    var ttsReady by remember { mutableStateOf(false) }
-    val tts = remember {
-        var instance: TextToSpeech? = null
-        instance = TextToSpeech(context) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                instance?.language = Locale("en", "IN")
-                ttsReady = true
-            }
-        }
-        instance
-    }
+    val narrationPlayer = remember { LiveNarrationPlayer(context.applicationContext) }
+    val narrationStatus by narrationPlayer.status.collectAsStateWithLifecycle()
 
     DisposableEffect(Unit) {
         onDispose {
-            tts.stop()
-            tts.shutdown()
+            narrationPlayer.shutdown()
         }
     }
 
-    LaunchedEffect(state.currentPage, state.narrationMuted, ttsReady) {
-        if (!ttsReady) return@LaunchedEffect
+    LaunchedEffect(state.currentPage, state.narrationMuted, state.savedKeyMasked) {
         if (state.narrationMuted) {
-            tts.stop()
+            narrationPlayer.stop()
             return@LaunchedEffect
         }
         val narration = when (state.currentPage) {
@@ -145,7 +133,17 @@ fun OnboardingScreen(
             4 -> "Special access se LYRA background me reliable chalti hai."
             else -> "Termux setup optional hai — coding aur terminal ke liye."
         }
-        tts.speak(narration, TextToSpeech.QUEUE_FLUSH, null, "lyra_onboarding_${state.currentPage}")
+        val voice = state.narrationVoice
+        narrationPlayer.speak(
+            text = narration,
+            apiKey = viewModel.getGeminiKeyForNarration(),
+            preferredModelId = voice.liveVoiceModelId,
+            voiceName = voice.voiceName,
+            style = voice.voiceStyle,
+            speakingSpeed = voice.speakingSpeed,
+            affectiveVoice = voice.affectiveVoice,
+            language = voice.language
+        )
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -169,13 +167,47 @@ fun OnboardingScreen(
                 ) {
                     Text("Chhodo", color = Color(0xFFD5E3FF), style = MaterialTheme.typography.labelLarge)
                 }
-                RoundIconButton(
-                    icon = if (state.narrationMuted) Icons.Outlined.VolumeOff else Icons.Outlined.VolumeUp,
-                    contentDescription = if (state.narrationMuted) "Unmute narration" else "Mute narration",
-                    onClick = viewModel::toggleMuteNarration,
-                    tint = Color.White,
-                    testTag = "onboarding_mute_button"
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (!state.narrationMuted) {
+                        val isLive = narrationStatus.sourceLabel.startsWith("Live") ||
+                            narrationStatus.sourceLabel.startsWith("Gemini Live")
+                        val badgeColor = when {
+                            narrationStatus.isLoading -> LyraBlueEnd
+                            isLive -> LyraSuccessGreen
+                            else -> Color(0xFF9EB0E0)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(badgeColor.copy(alpha = 0.16f))
+                                .border(1.dp, badgeColor.copy(alpha = 0.55f), RoundedCornerShape(50))
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                .testTag("onboarding_voice_source_badge")
+                        ) {
+                            Text(
+                                text = when {
+                                    narrationStatus.isLoading -> "Connecting Live..."
+                                    isLive -> "● ${narrationStatus.sourceLabel}"
+                                    else -> "Device TTS"
+                                },
+                                color = badgeColor,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    RoundIconButton(
+                        icon = if (state.narrationMuted) Icons.Outlined.VolumeOff else Icons.Outlined.VolumeUp,
+                        contentDescription = if (state.narrationMuted) "Unmute narration" else "Mute narration",
+                        onClick = viewModel::toggleMuteNarration,
+                        tint = Color.White,
+                        testTag = "onboarding_mute_button"
+                    )
+                }
             }
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth().widthIn(max = 560.dp)) {

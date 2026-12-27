@@ -61,7 +61,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -88,6 +90,7 @@ import com.lyra.ai.core.data.VoiceStylePreset
 import com.lyra.ai.core.llm.GeminiClient
 import com.lyra.ai.core.llm.LlmProviderType
 import com.lyra.ai.core.voice.GeminiLiveClient
+import com.lyra.ai.core.voice.LiveNarrationPlayer
 import com.lyra.ai.core.voice.LiveVoiceState
 import com.lyra.ai.core.voice.LyraLiveService
 import com.lyra.ai.core.voice.LyraTtsManager
@@ -141,8 +144,16 @@ fun VoiceEngineScreen(
 
     val ttsManager = remember { LyraTtsManager(context.applicationContext).apply { ensureInitialized() } }
     val ttsStatus by ttsManager.status.collectAsStateWithLifecycle()
+    val liveNarrationPlayer = remember {
+        LiveNarrationPlayer(
+            context = context.applicationContext,
+            fallbackTts = ttsManager
+        )
+    }
+    val narrationStatus by liveNarrationPlayer.status.collectAsStateWithLifecycle()
+    val previewScope = rememberCoroutineScope()
     DisposableEffect(Unit) {
-        onDispose { ttsManager.shutdown() }
+        onDispose { liveNarrationPlayer.shutdown() }
     }
 
     Column(
@@ -474,7 +485,7 @@ fun VoiceEngineScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Outlined.RecordVoiceOver, contentDescription = null, tint = palette.accentEnd, modifier = Modifier.size(20.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Live voice model (Gemini 3.8+)", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                            Text("Live voice model (auto-fallback enabled)", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
                         }
 
                         Row(
@@ -659,25 +670,48 @@ fun VoiceEngineScreen(
                         }
 
                         OutlinedNeumorphicButton(
-                            text = if (ttsStatus.ready) "Ek test line bulwao" else "TTS load ho raha hai...",
+                            text = when {
+                                narrationStatus.isLoading -> "Live voice connect ho rahi hai..."
+                                narrationStatus.isPlaying -> "Bol rahi hoon (${narrationStatus.sourceLabel})..."
+                                else -> "Ek test line bulwao (Live Voice)"
+                            },
                             leadingIcon = Icons.Rounded.VolumeUp,
-                            enabled = ttsStatus.ready,
+                            enabled = !narrationStatus.isLoading,
                             onClick = {
                                 val sampleLine = when (state.prefs.language) {
                                     LyraLanguage.HINDI -> "नमस्ते! मैं लायरा हूँ, आपकी मदद के लिए तैयार हूँ।"
                                     LyraLanguage.ENGLISH -> "Hi there! I am Lyra, ready to help you."
                                     LyraLanguage.HINGLISH -> "Namaste! Main LYRA hoon, ${state.prefs.voiceName} voice aur ${state.prefs.voiceStyle.label} style ke saath taiyaar."
                                 }
-                                ttsManager.speak(
-                                    text = sampleLine,
-                                    language = state.prefs.language,
-                                    style = state.prefs.voiceStyle,
-                                    speakingSpeed = speedSlider
-                                )
+                                previewScope.launch {
+                                    val key = viewModel.getGeminiKeyForPreview()
+                                    liveNarrationPlayer.speak(
+                                        text = sampleLine,
+                                        apiKey = key,
+                                        preferredModelId = state.prefs.liveVoiceModelId,
+                                        voiceName = state.prefs.voiceName,
+                                        style = state.prefs.voiceStyle,
+                                        speakingSpeed = speedSlider,
+                                        affectiveVoice = state.prefs.affectiveVoice,
+                                        language = state.prefs.language
+                                    )
+                                }
                             },
                             modifier = Modifier.fillMaxWidth(),
                             testTag = "voice_test_tts_button"
                         )
+                        if (narrationStatus.sourceLabel.isNotBlank() && !narrationStatus.isLoading) {
+                            Text(
+                                text = "Voice source: ${narrationStatus.sourceLabel}" +
+                                    (if (narrationStatus.activeModelId.isNotBlank()) " (${narrationStatus.activeModelId})" else ""),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (narrationStatus.sourceLabel.startsWith("Live") || narrationStatus.sourceLabel.startsWith("Gemini Live")) {
+                                    palette.success
+                                } else {
+                                    palette.textSecondary
+                                }
+                            )
+                        }
                         if (ttsStatus.ready && !ttsStatus.hindiVoiceAvailable) {
                             OutlinedNeumorphicButton(
                                 text = "Hindi TTS Voice Pack install karo",
@@ -686,8 +720,12 @@ fun VoiceEngineScreen(
                                 testTag = "install_hindi_tts_button"
                             )
                         }
-                        if (ttsStatus.lastError != null) {
-                            Text(ttsStatus.lastError.orEmpty(), style = MaterialTheme.typography.bodyMedium, color = palette.error)
+                        if (ttsStatus.lastError != null || narrationStatus.lastError != null) {
+                            Text(
+                                text = narrationStatus.lastError ?: ttsStatus.lastError.orEmpty(),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.error
+                            )
                         }
                     }
                 }
