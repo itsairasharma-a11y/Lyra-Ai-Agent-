@@ -91,7 +91,7 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
             cp -f .keystore-cache/debug.keystore debug.keystore
           fi
-          SHA256="$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey 2>/dev/null | awk '/SHA256:/ {print $2; exit}')"
+          SHA256="$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey 2>/dev/null | awk '/SHA256:/ {print $2; exit}' || true)"
           echo "sha256=${SHA256:-unknown}" >> "$GITHUB_OUTPUT"
           echo "Debug APK signing cert SHA-256: ${SHA256:-unknown}"
 
