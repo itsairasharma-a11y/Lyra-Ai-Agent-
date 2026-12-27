@@ -71,26 +71,29 @@ class TaskDispatcher(
 
     private var activeBatchJob: Job? = null
 
-    fun dispatch(userRequest: String) {
+    fun dispatch(userRequest: String, cancelExisting: Boolean = true) {
         val clean = userRequest.trim()
         if (clean.isEmpty()) return
 
-        stopAll()
+        if (cancelExisting) {
+            stopAll()
+        }
         _lastGoal.value = clean
         _isRunning.value = true
-        _tasks.value = listOf(
-            TaskItemUiState(
-                id = "planning",
-                title = "Planning sub-tasks...",
-                mode = ExecutionMode.BACKGROUND,
-                status = SubTaskStatus.RUNNING,
-                summary = clean.take(60)
-            )
+        val initialItem = TaskItemUiState(
+            id = if (cancelExisting) "planning" else "planning_${System.currentTimeMillis() % 10000}",
+            title = "Planning sub-tasks...",
+            mode = ExecutionMode.BACKGROUND,
+            status = SubTaskStatus.RUNNING,
+            summary = clean.take(60)
         )
+        _tasks.value = if (cancelExisting) listOf(initialItem) else (_tasks.value + initialItem)
 
+        val prevJob = if (cancelExisting) null else activeBatchJob
         activeBatchJob = scope.launch {
             var completedResults: List<ToolResult> = emptyList()
             try {
+                prevJob?.join()
                 val planned = taskPlanner.plan(clean)
                 _tasks.value = planned.map {
                     TaskItemUiState(
@@ -237,15 +240,18 @@ class TaskDispatcher(
                 Regex("""\b(play music|gaana bajao|play song|next song|pause music)\b"""),
                 Regex("""\b(remember that|yaad rakh|yaad rakho|save to journal|diary me likh)\b"""),
                 Regex("""\b(run command|execute|pkg install|pip install|npm install|search web|google search)\b"""),
-                Regex("""\b(create app|build app|app banao|website banao|bana do)\b""")
+                Regex("""\b(create|build)\s+(an?\s+)?([a-z0-9_-]+\s+){0,2}(app|apk|project|website|script|api)\b"""),
+                Regex("""\b(app banao|website banao|apk banao|bana do)\b""")
             )
             if (strongImperatives.any { it.containsMatchIn(lower) }) return true
 
             val informationalPrefixes = listOf(
                 "what is ", "what are ", "what's ", "whats ", "who is ", "where is ", "when is ",
-                "why is ", "why does ", "how does ", "how do ", "how to ", "explain ", "define ",
-                "difference between ", "tell me about ", "kya hai", "kaise ", "kyu ", "kyun ",
-                "batao kya", "samjhao "
+                "which file", "which files", "which tool", "which agent", "what file", "what files",
+                "what happened", "what error", "why is ", "why does ", "why did ", "how does ",
+                "how do ", "how to ", "explain ", "define ", "difference between ", "tell me about ",
+                "status", "progress", "update", "kya hai", "kaunsi file", "kaun si file", "kya chal raha",
+                "kaise ", "kyu ", "kyun ", "batao kya", "samjhao "
             )
             if (informationalPrefixes.any { lower.startsWith(it) }) return false
             if (lower.endsWith("?")) {

@@ -4,7 +4,9 @@ import android.app.Application
 import com.lyra.ai.core.accessibility.ScreenControllerRouter
 import com.lyra.ai.core.agentic.AgenticRunner
 import com.lyra.ai.core.coding.CodingAssistant
+import com.lyra.ai.core.coding.DevJobManager
 import com.lyra.ai.core.data.ChatRepository
+import java.io.File
 import com.lyra.ai.core.data.JournalStore
 import com.lyra.ai.core.data.MemoryStore
 import com.lyra.ai.core.data.NotificationsStore
@@ -90,6 +92,9 @@ class AppContainer(application: Application) {
         notificationsStore = notificationsStore
     )
 
+    // Persistent background dev job manager
+    val devJobManager = DevJobManager(File(application.filesDir, "lyra_dev_jobs.json"))
+
     // Phase 5 coding assistant over Termux
     val codingAssistant = CodingAssistant(
         termuxBridge = termuxBridge,
@@ -100,7 +105,8 @@ class AppContainer(application: Application) {
         prefsRepo = prefsRepo,
         notificationsStore = notificationsStore,
         appContext = application,
-        memoryStore = memoryStore
+        memoryStore = memoryStore,
+        devJobManager = devJobManager
     )
 
     val toolRegistry = ToolRegistry(prefsRepo).apply {

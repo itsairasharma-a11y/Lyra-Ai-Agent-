@@ -12,6 +12,7 @@ import com.lyra.ai.core.llm.LlmRouter
 import com.lyra.ai.core.security.ApiKeyStore
 import com.lyra.ai.core.termux.TermuxBridge
 import com.lyra.ai.core.termux.TermuxEnvReport
+import com.lyra.ai.core.termux.TermuxToolDiscovery
 import com.lyra.ai.core.tools.ExecutionMode
 import com.lyra.ai.core.tools.LyraTool
 import com.lyra.ai.core.tools.RiskLevel
@@ -69,7 +70,14 @@ data class CodingUiState(
     val projectFiles: List<String> = emptyList(),
     val liveInTermux: Boolean = false,
     val isProbingEnv: Boolean = false,
-    val hasGitCheckpoint: Boolean = false
+    val hasGitCheckpoint: Boolean = false,
+    val devMode: DevMode = DevMode.BUILD,
+    val paused: Boolean = false,
+    val activeJobId: String? = null,
+    val currentCommand: String = "",
+    val apkPaths: List<String> = emptyList(),
+    val lastDiagnostic: DiagnosticReport? = null,
+    val progressPercent: Int? = null
 )
 
 /**
@@ -88,7 +96,8 @@ class CodingAssistant(
     private val prefsRepo: PreferencesRepository,
     private val notificationsStore: NotificationsStore,
     private val appContext: Context? = null,
-    private val memoryStore: MemoryStore? = null
+    private val memoryStore: MemoryStore? = null,
+    private val devJobManager: DevJobManager? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -96,13 +105,69 @@ class CodingAssistant(
     val state: StateFlow<CodingUiState> = _state.asStateFlow()
 
     private var activeJob: Job? = null
+    @Volatile private var pausedFlag: Boolean = false
+    @Volatile private var activeJobIdRef: String? = null
 
     fun setLiveInTermux(enabled: Boolean) {
         _state.update { it.copy(liveInTermux = enabled) }
     }
 
+    fun setDevMode(mode: DevMode) {
+        _state.update { it.copy(devMode = mode) }
+    }
+
+    fun pause() {
+        if (!_state.value.running) return
+        pausedFlag = true
+        activeJobIdRef?.let { devJobManager?.setStatus(it, DevJobStatus.PAUSED) }
+        _state.update { it.copy(paused = true, statusLine = "Paused — Resume dabao aage badhne ke liye") }
+        appendRawLive("[PAUSED] Execution paused after current step completes.")
+    }
+
+    fun resume() {
+        if (!_state.value.running) return
+        pausedFlag = false
+        activeJobIdRef?.let { devJobManager?.setStatus(it, DevJobStatus.RUNNING) }
+        _state.update { it.copy(paused = false, statusLine = "Resumed — agla step chal raha hai...") }
+        appendRawLive("[RESUMED] Execution resumed.")
+    }
+
+    /**
+     * Compact live snapshot injected into Chat's Gemini system prompt so LYRA can answer
+     * mid-build questions ("Which files are you creating?") accurately without interrupting work.
+     */
+    fun buildLiveContextForChat(): String {
+        val s = _state.value
+        val job = devJobManager?.activeOrLatestJob()
+        if (!s.running && s.goal.isBlank() && job == null) return ""
+        return buildString {
+            appendLine("=== LIVE DEV ENGINE CONTEXT (READ-ONLY) ===")
+            appendLine("Mode: ${s.devMode.name} (${s.devMode.shortHint})")
+            appendLine("Running: ${s.running} | Paused: ${s.paused} | Job ID: ${s.activeJobId ?: job?.id ?: "none"}")
+            if (s.activeProject.isNotBlank()) appendLine("Active Project: ~/lyra-workspace/${s.activeProject}/")
+            if (s.goal.isNotBlank()) appendLine("Current Goal: ${s.goal}")
+            appendLine("Status: ${s.statusLine}")
+            s.progressPercent?.let { appendLine("Real Progress: $it% (${s.steps.count { st -> st.status == CodingStepStatus.DONE }}/${s.plan.size} plan units)") }
+            if (s.currentCommand.isNotBlank()) appendLine("Last/Current Command: ${SecretRedactor.redact(s.currentCommand).take(180)}")
+            if (s.projectFiles.isNotEmpty()) appendLine("Project Files (${s.projectFiles.size}): ${s.projectFiles.take(25).joinToString(", ")}")
+            if (s.apkPaths.isNotEmpty()) appendLine("APK Output: ${s.apkPaths.joinToString(", ")}")
+            s.lastDiagnostic?.let { appendLine("Last Diagnostic: ${it.formatSummary()}") }
+            if (s.summary.isNotBlank() && !s.running) appendLine("Last Summary: ${s.summary.take(250)}")
+        }.trim()
+    }
+
     fun clearOutput() {
-        _state.update { it.copy(liveOutput = "", steps = emptyList(), summary = "", errorMessage = null, statusLine = "Ready") }
+        _state.update {
+            it.copy(
+                liveOutput = "",
+                steps = emptyList(),
+                summary = "",
+                errorMessage = null,
+                lastDiagnostic = null,
+                progressPercent = null,
+                statusLine = "Ready"
+            )
+        }
     }
 
     fun probeEnvironment() {
@@ -195,16 +260,33 @@ class CodingAssistant(
             ?: _state.value.activeProject.takeIf { it.isNotBlank() }
             ?: ""
 
+        val activeMode = _state.value.devMode
+        pausedFlag = false
+        val jobRecord = devJobManager?.createJob(
+            title = cleanGoal,
+            project = initialProject.ifBlank { "auto-select" },
+            mode = activeMode,
+            agent = if (activeMode == DevMode.PLAN) "PlannerAgent" else "CodingAgent"
+        )
+        activeJobIdRef = jobRecord?.id
+        jobRecord?.let { devJobManager?.setStatus(it.id, DevJobStatus.RUNNING) }
+
         _state.update {
             it.copy(
                 running = true,
+                paused = false,
+                activeJobId = jobRecord?.id,
                 goal = cleanGoal,
                 activeProject = initialProject,
                 plan = emptyList(),
                 currentStep = 0,
                 steps = emptyList(),
                 projectFiles = emptyList(),
-                liveOutput = "[LYRA] Autonomous Termux Dev Agent started.\n[GOAL] $cleanGoal",
+                apkPaths = emptyList(),
+                currentCommand = "",
+                lastDiagnostic = null,
+                progressPercent = null,
+                liveOutput = "[LYRA] ${activeMode.label} Mode started${jobRecord?.let { j -> " (${j.id})" } ?: ""}.\n[GOAL] $cleanGoal",
                 statusLine = "Termux environment ready check ho raha hai...",
                 summary = "",
                 errorMessage = null,
@@ -237,11 +319,23 @@ class CodingAssistant(
                     return@launch
                 }
 
-                // Probe Termux tools once if not cached so the agent knows exact installed packages upfront.
+                // Run structured Termux Tool Discovery upfront so missing build tools are reported honestly.
                 var envReport = _state.value.envReport
                 if (envReport == null || envReport.tools.isEmpty()) {
                     _state.update { it.copy(statusLine = "Termux dev tools scan ho rahe hain...") }
-                    envReport = termuxBridge.diagnoseEnvironment()
+                    val discovery = termuxBridge.discoverTools()
+                    if (discovery.tools.isNotEmpty()) {
+                        val boolMap = discovery.tools.mapValues { it.value.installed }
+                        envReport = TermuxEnvReport(tools = boolMap, rawSummary = discovery.summaryLine())
+                        val required = TermuxToolDiscovery.requiredToolsForGoal(cleanGoal)
+                        val missingReq = discovery.missingFrom(required)
+                        if (missingReq.isNotEmpty()) {
+                            val hint = discovery.installHintFor(missingReq)
+                            appendRawLive("[DISCOVERY] Missing required tools: ${missingReq.joinToString(", ")}${if (hint.isNotBlank()) " -> $hint" else ""}")
+                        }
+                    } else {
+                        envReport = termuxBridge.diagnoseEnvironment()
+                    }
                     _state.update { it.copy(envReport = envReport) }
                     appendRawLive("[ENV] ${envReport.rawSummary}")
                 }
@@ -256,6 +350,7 @@ class CodingAssistant(
                 var lastFailSignature = ""
                 var consecutiveSameFail = 0
                 var stuckHint = ""
+                val categoryAttempts = mutableMapOf<DiagnosticCategory, Int>()
 
                 val lessonsBlock = memoryStore?.buildLessonsContext(cleanGoal, limit = 6).orEmpty()
                 var gitAvailable = envReport.tools["git"] == true
@@ -263,15 +358,27 @@ class CodingAssistant(
                 var writesSinceCommit = 0
 
                 for (step in 1..MAX_STEPS) {
+                    // Cooperative pause checkpoint between steps
+                    while (pausedFlag && isActive) {
+                        delay(350L)
+                    }
                     val latestPrefs = prefsRepo.getSnapshot()
-                    val autonomousMode = latestPrefs.trustWorkspaceCommands
+                    val activeMode = _state.value.devMode
+                    val autonomousMode = when (activeMode) {
+                        DevMode.PLAN -> false
+                        DevMode.AUTO -> true
+                        DevMode.BUILD -> latestPrefs.trustWorkspaceCommands
+                    }
 
-                    val stepStatus = "Step $step/$MAX_STEPS: ${activeProvider.label} agla step plan kar raha hai..."
+                    val stepStatus = "Step $step/$MAX_STEPS (${activeMode.label}): ${activeProvider.label} agla step plan kar raha hai..."
                     _state.update {
                         it.copy(
                             currentStep = step,
                             statusLine = stepStatus
                         )
+                    }
+                    activeJobIdRef?.let { jid ->
+                        devJobManager?.updateJob(jid) { it.copy(currentStep = stepStatus) }
                     }
                     appContext?.let { CodingAgentService.startOrUpdate(it, stepStatus) }
 
@@ -298,6 +405,10 @@ class CodingAssistant(
                         appendLine("Step: $step / $MAX_STEPS")
                         appendLine("Workspace root: ${TermuxCommandGuard.WORKSPACE_TILDE}/<project>/")
                         appendLine("Current project: ${projectName.ifBlank { "(choose a short slug like notes-api or todo-app)" }}")
+                        appendLine("Dev Mode: ${activeMode.name} (${activeMode.shortHint})")
+                        if (activeMode == DevMode.PLAN) {
+                            appendLine("STRICT PLAN MODE: DO NOT modify files or execute build/write commands. Inspect only if needed (list_files/read_file), then return action='done' with a clear step-by-step plan in `plan` and `summary`.")
+                        }
                         appendLine("Autonomous mode: ${if (autonomousMode) "ON (in-workspace edits and safe dev commands run immediately)" else "OFF (non-allowlisted commands ask user approval)"}")
                         appendLine()
                         appendLine("Termux environment:")
@@ -384,9 +495,47 @@ class CodingAssistant(
                     val reason = obj.optString("reason", action)
                     val workdir = TermuxCommandGuard.projectDir(projectName)
 
+                    // Enforce strict read-only boundary in PLAN mode
+                    if (activeMode == DevMode.PLAN && action in setOf("write_file", "patch_file", "delete_file", "run_command", "run_live_termux")) {
+                        val planSummary = buildString {
+                            appendLine("Plan ready (Plan Mode — koi file modify ya command execute nahi hui).")
+                            if (planList.isNotEmpty()) {
+                                planList.forEachIndexed { idx, item -> appendLine("${idx + 1}. $item") }
+                            } else {
+                                appendLine("Proposed next action: $action — $reason")
+                            }
+                        }.trim()
+                        val blockedRec = CodingStepRecord(step, action, projectName, "Plan mode read-only", CodingStepStatus.DONE, stdout = planSummary)
+                        stepRecords.add(blockedRec)
+                        appendLiveOutput(blockedRec)
+                        finishTask(planSummary, stepRecords, ok = true)
+                        return@launch
+                    }
+
+                    activeJobIdRef?.let { jid ->
+                        devJobManager?.updateJob(jid) {
+                            it.copy(
+                                project = projectName,
+                                totalUnits = planList.size.coerceAtLeast(it.totalUnits),
+                                currentCommand = obj.optString("command").ifBlank { "$action ${obj.optString("path")}".trim() }
+                            )
+                        }
+                    }
+                    _state.update {
+                        it.copy(currentCommand = obj.optString("command").ifBlank { "$action ${obj.optString("path")}".trim() })
+                    }
+
                     if (action == "done") {
-                        if (gitAvailable && writesSinceCommit > 0) {
+                        if (gitAvailable && writesSinceCommit > 0 && activeMode != DevMode.PLAN) {
                             gitInitialized = createGitCheckpoint(workdir, "LYRA final: ${cleanGoal.take(40)}", gitInitialized)
+                        }
+                        val foundApks = if (activeMode != DevMode.PLAN) findApkPaths(workdir) else emptyList()
+                        if (foundApks.isNotEmpty()) {
+                            _state.update { it.copy(apkPaths = foundApks) }
+                            activeJobIdRef?.let { jid ->
+                                devJobManager?.updateJob(jid) { it.copy(apkPath = foundApks.first()) }
+                            }
+                            appendRawLive("[APK] Found: ${foundApks.joinToString(", ")}")
                         }
                         val finalSummary = obj.optString("summary", reason)
                             .ifBlank { "Task complete: ~/lyra-workspace/$projectName/" }
@@ -487,7 +636,19 @@ class CodingAssistant(
 
                     stepRecords.add(record)
                     appendLiveOutput(record)
-                    _state.update { it.copy(steps = stepRecords.toList()) }
+                    val doneUnits = stepRecords.count { it.status == CodingStepStatus.DONE && it.action != "list_files" }
+                    val totalUnits = planList.size
+                    val realPct = if (totalUnits > 0) ((doneUnits.coerceAtMost(totalUnits) * 100f) / totalUnits).toInt() else null
+                    _state.update { it.copy(steps = stepRecords.toList(), progressPercent = realPct) }
+                    activeJobIdRef?.let { jid ->
+                        devJobManager?.updateJob(jid) {
+                            it.copy(
+                                completedUnits = doneUnits.coerceAtMost(totalUnits.coerceAtLeast(doneUnits)),
+                                totalUnits = totalUnits,
+                                generatedFiles = trackedFiles.toList()
+                            )
+                        }
+                    }
 
                     if (record.status == CodingStepStatus.CANCELLED) {
                         finishTask("User ne step $step cancel kar diya.", stepRecords, ok = false)
@@ -502,8 +663,29 @@ class CodingAssistant(
                         }
                     }
 
-                    // Update stuck-loop detector so the agent pivots instead of repeating the exact failing command.
+                    // Self-Diagnostic + bounded-retry stuck-loop detector
                     if (record.status == CodingStepStatus.FAILED || record.status == CodingStepStatus.BLOCKED) {
+                        val errText = record.stderr.ifBlank { record.stdout.ifBlank { record.reason } }
+                        val initialDiag = DevDiagnosticsEngine.diagnose(
+                            errorText = errText,
+                            exitCode = record.exitCode ?: -1,
+                            command = record.target,
+                            previousAttemptsForError = 0
+                        )
+                        val seenCount = categoryAttempts.getOrDefault(initialDiag.category, 0)
+                        val diag = DevDiagnosticsEngine.diagnose(
+                            errorText = errText,
+                            exitCode = record.exitCode ?: -1,
+                            command = record.target,
+                            previousAttemptsForError = seenCount
+                        )
+                        categoryAttempts[diag.category] = seenCount + 1
+                        _state.update { it.copy(lastDiagnostic = diag) }
+                        activeJobIdRef?.let { jid ->
+                            devJobManager?.updateJob(jid) { it.copy(lastDiagnostic = diag.formatSummary()) }
+                        }
+                        appendRawLive("[DIAG] ${diag.formatSummary()}")
+
                         val sig = "${record.action}::${record.target.trim()}"
                         if (sig == lastFailSignature) {
                             consecutiveSameFail++
@@ -511,17 +693,22 @@ class CodingAssistant(
                             lastFailSignature = sig
                             consecutiveSameFail = 1
                         }
-                        if (consecutiveSameFail >= 2) {
-                            stuckHint = "CRITICAL SELF-CORRECTION: '${record.target}' failed $consecutiveSameFail times in a row. DO NOT repeat the same command verbatim — diagnose stderr, install missing packages, fix code/path, or pick a working alternative."
-                            val lesson = MemoryStore.sanitizeLesson("Coding failure in $projectName (${record.action}): ${record.stderr.take(120)}")
+                        stuckHint = if (diag.category == DiagnosticCategory.STUCK_LOOP || consecutiveSameFail >= 2) {
+                            val lesson = MemoryStore.sanitizeLesson("Coding failure in $projectName (${diag.category.label}): ${diag.rootCause.take(110)}")
                             if (lesson.isNotBlank()) memoryStore?.addMemory(MemoryCategory.LESSON, lesson)
+                            "CRITICAL SELF-CORRECTION [${diag.category.label}]: ${diag.rootCause} Proposed fix: ${diag.proposedFix}. DO NOT repeat the exact failing command verbatim."
                         } else {
-                            stuckHint = ""
+                            "DIAGNOSTIC [${diag.category.label}]: ${diag.rootCause} Suggested fix: ${diag.proposedFix}"
+                        }
+                        if (diag.category == DiagnosticCategory.STUCK_LOOP) {
+                            failTask("Auto-retry halted (${diag.rootCause}). Terminal log dekho aur aage ka instruction do.", stepRecords)
+                            return@launch
                         }
                     } else {
                         lastFailSignature = ""
                         consecutiveSameFail = 0
                         stuckHint = ""
+                        _state.update { it.copy(lastDiagnostic = null) }
                     }
                 }
 
@@ -855,8 +1042,10 @@ class CodingAssistant(
     }
 
     private fun appendRawLive(line: String) {
+        val safe = SecretRedactor.redact(line)
+        activeJobIdRef?.let { devJobManager?.appendLog(it, safe) }
         _state.update {
-            it.copy(liveOutput = (it.liveOutput + "\n" + line).trim().takeLast(MAX_LIVE_OUTPUT_CHARS))
+            it.copy(liveOutput = (it.liveOutput + "\n" + safe).trim().takeLast(MAX_LIVE_OUTPUT_CHARS))
         }
     }
 
@@ -868,6 +1057,17 @@ class CodingAssistant(
             if (rec.exitCode != null) appendLine("exit=${rec.exitCode}")
         }
         appendRawLive(chunk)
+    }
+
+    private suspend fun findApkPaths(workdir: String): List<String> {
+        val qWork = TermuxCommandGuard.shellQuote(workdir)
+        val res = termuxBridge.run(
+            command = "if [ -d $qWork ]; then find $qWork -maxdepth 6 -name '*.apk' -type f 2>/dev/null | head -n 10; fi",
+            workdir = TermuxBridge.TERMUX_HOME,
+            timeoutMs = 10_000L
+        )
+        if (!res.ok) return emptyList()
+        return res.stdout.lines().map { it.trim() }.filter { it.endsWith(".apk") }
     }
 
     private suspend fun createGitCheckpoint(workdir: String, message: String, alreadyInitialized: Boolean): Boolean {
@@ -884,39 +1084,59 @@ class CodingAssistant(
 
     private suspend fun failTask(msg: String, records: List<CodingStepRecord>) {
         appContext?.let { CodingAgentService.stop(it) }
-        appendRawLive("[FAILED] $msg")
+        val safeMsg = SecretRedactor.redact(msg)
+        activeJobIdRef?.let { devJobManager?.setStatus(it, DevJobStatus.FAILED, error = safeMsg) }
+        activeJobIdRef = null
+        pausedFlag = false
+        appendRawLive("[FAILED] $safeMsg")
         _state.update {
             it.copy(
                 running = false,
+                paused = false,
                 statusLine = "Failed",
-                errorMessage = msg,
-                summary = msg,
+                errorMessage = safeMsg,
+                summary = safeMsg,
                 steps = records
             )
         }
-        notificationsStore.add("TASK", "Coding Agent (Failed)", msg)
+        notificationsStore.add("TASK", "Coding Agent (Failed)", safeMsg)
     }
 
     private suspend fun finishTask(summary: String, records: List<CodingStepRecord>, ok: Boolean) {
         appContext?.let { CodingAgentService.stop(it) }
-        appendRawLive(if (ok) "[DONE] $summary" else "[STOPPED] $summary")
+        val safeSummary = SecretRedactor.redact(summary)
+        activeJobIdRef?.let {
+            devJobManager?.setStatus(
+                it,
+                if (ok) DevJobStatus.DONE else DevJobStatus.CANCELLED,
+                error = if (ok) null else safeSummary
+            )
+        }
+        activeJobIdRef = null
+        pausedFlag = false
+        appendRawLive(if (ok) "[DONE] $safeSummary" else "[STOPPED] $safeSummary")
         _state.update {
             it.copy(
                 running = false,
+                paused = false,
+                progressPercent = if (ok) 100 else it.progressPercent,
                 statusLine = if (ok) "Done" else "Stopped",
-                summary = summary,
+                summary = safeSummary,
                 steps = records
             )
         }
-        notificationsStore.add("TASK", "Coding Agent (${if (ok) "Done" else "Stopped"})", summary)
+        notificationsStore.add("TASK", "Coding Agent (${if (ok) "Done" else "Stopped"})", safeSummary)
     }
 
     fun stop() {
         appContext?.let { CodingAgentService.stop(it) }
+        activeJobIdRef?.let { devJobManager?.setStatus(it, DevJobStatus.CANCELLED) }
+        activeJobIdRef = null
+        pausedFlag = false
         safetyGate.cancelCurrent()
         activeJob?.cancel()
         activeJob = null
-        _state.update { it.copy(running = false, statusLine = "Stopped") }
+        _state.update { it.copy(running = false, paused = false, statusLine = "Stopped") }
     }
 
     private fun codingTool(action: String): LyraTool = object : LyraTool {

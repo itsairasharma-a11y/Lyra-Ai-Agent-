@@ -124,7 +124,11 @@ fun LyraAppRoot(container: AppContainer) {
                             container.prefsRepo,
                             container.apiKeyStore,
                             container.llmRouter,
-                            container.taskDispatcher
+                            container.taskDispatcher,
+                            container.codingAssistant,
+                            container.devJobManager,
+                            container.termuxBridge,
+                            container.shizukuBridge
                         ) as T
                     modelClass.isAssignableFrom(YaadeinViewModel::class.java) ->
                         YaadeinViewModel(

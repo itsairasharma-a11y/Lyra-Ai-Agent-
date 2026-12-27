@@ -7,8 +7,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
+import com.lyra.ai.core.coding.SecretRedactor
 import com.lyra.ai.core.data.db.LyraDao
 import com.lyra.ai.core.data.db.TermuxLogEntity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -43,6 +45,16 @@ data class TermuxStatusCheck(
     val termuxApiInstalled: Boolean,
     val hasRunCommandPermission: Boolean,
     val lastSelfTest: TermuxResult? = null
+)
+
+data class TermuxDiagnostics(
+    val installed: Boolean,
+    val versionName: String = "",
+    val versionCode: Long = -1L,
+    val runCommandServiceResolved: Boolean = false,
+    val hasRunCommandPermission: Boolean = false,
+    val termuxApiInstalled: Boolean = false,
+    val compatibilityNote: String = ""
 )
 
 data class TermuxEnvReport(
@@ -93,6 +105,63 @@ class TermuxBridge(
         val launch = context.packageManager.getLaunchIntentForPackage(TERMUX_PACKAGE) ?: return false
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return runCatching { context.startActivity(launch) }.isSuccess
+    }
+
+    /**
+     * Checks installed Termux version, RunCommandService resolution, permission, and API compatibility.
+     */
+    @Suppress("DEPRECATION")
+    fun getTermuxDiagnostics(): TermuxDiagnostics {
+        val pkgInfo = runCatching { context.packageManager.getPackageInfo(TERMUX_PACKAGE, 0) }.getOrNull()
+        if (pkgInfo == null) {
+            return TermuxDiagnostics(
+                installed = false,
+                compatibilityNote = "Termux installed nahi hai (F-Droid/GitHub release 0.118+ recommended)."
+            )
+        }
+        val versionName = pkgInfo.versionName.orEmpty()
+        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            pkgInfo.longVersionCode
+        } else {
+            pkgInfo.versionCode.toLong()
+        }
+        val probeIntent = Intent(ACTION_RUN_COMMAND).apply {
+            component = ComponentName(TERMUX_PACKAGE, RUN_COMMAND_SERVICE)
+        }
+        val resolved = runCatching {
+            context.packageManager.resolveService(probeIntent, 0) != null
+        }.getOrDefault(false)
+        val hasPerm = hasRunCommandPermission()
+        val apiInstalled = isTermuxApiInstalled()
+        val note = when {
+            !resolved -> "Termux v$versionName mila, par RunCommandService resolve nahi hui. F-Droid/GitHub latest Termux build check karo."
+            !hasPerm -> "Termux v$versionName ready, par RUN_COMMAND permission missing hai."
+            else -> "Termux v$versionName (code $versionCode) RUN_COMMAND compatible."
+        }
+        return TermuxDiagnostics(
+            installed = true,
+            versionName = versionName,
+            versionCode = versionCode,
+            runCommandServiceResolved = resolved,
+            hasRunCommandPermission = hasPerm,
+            termuxApiInstalled = apiInstalled,
+            compatibilityNote = note
+        )
+    }
+
+    /**
+     * Runs the full Termux Tool Discovery probe and returns real executable paths & versions.
+     * Never assumes a previously cached tool is still installed.
+     */
+    suspend fun discoverTools(): ToolDiscoveryReport {
+        if (!isTermuxInstalled() || !hasRunCommandPermission()) {
+            return ToolDiscoveryReport(rawError = "Termux unavailable or RUN_COMMAND permission missing.")
+        }
+        val res = run(TermuxToolDiscovery.buildProbeCommand(), timeoutMs = 20_000L)
+        if (!res.ok) {
+            return ToolDiscoveryReport(rawError = res.message.ifBlank { res.stderr })
+        }
+        return TermuxToolDiscovery.parseOutput(res.stdout)
     }
 
     suspend fun selfTest(): TermuxResult {
@@ -290,7 +359,12 @@ class TermuxBridge(
             return startError.copy(durationMs = System.currentTimeMillis() - startMs)
         }
 
-        val result = withTimeoutOrNull(timeoutMs) { deferred.await() }
+        val result = try {
+            withTimeoutOrNull(timeoutMs) { deferred.await() }
+        } catch (ce: CancellationException) {
+            pendingResults.remove(correlationId)
+            throw ce
+        }
         pendingResults.remove(correlationId)
         val elapsed = System.currentTimeMillis() - startMs
 
@@ -353,11 +427,16 @@ class TermuxBridge(
 
     private suspend fun logToDb(command: String, result: TermuxResult) {
         runCatching {
+            val safeCmd = SecretRedactor.redact(command)
+            val safeOut = SecretRedactor.redact(result.stdout).take(MAX_OUTPUT_BYTES)
+            val safeErr = SecretRedactor.redact(
+                if (result.ok) result.stderr else result.stderr.ifBlank { result.message }
+            ).take(MAX_OUTPUT_BYTES)
             dao.insertTermuxLog(
                 TermuxLogEntity(
-                    command = command,
-                    stdout = result.stdout.take(MAX_OUTPUT_BYTES),
-                    stderr = (if (result.ok) result.stderr else result.stderr.ifBlank { result.message }).take(MAX_OUTPUT_BYTES),
+                    command = safeCmd,
+                    stdout = safeOut,
+                    stderr = safeErr,
                     exitCode = result.exitCode,
                     durationMs = result.durationMs
                 )
@@ -504,5 +583,13 @@ class TermuxBridge(
             val deferred = pendingResults.remove(correlationId) ?: return
             deferred.complete(classifyResult(stdout, stderr, exitCode, err, errmsg))
         }
+
+        fun cancelPending(correlationId: String): Boolean {
+            val deferred = pendingResults.remove(correlationId) ?: return false
+            deferred.cancel()
+            return true
+        }
+
+        fun pendingCount(): Int = pendingResults.size
     }
 }

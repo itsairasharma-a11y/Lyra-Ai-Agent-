@@ -8,6 +8,9 @@ import android.content.pm.PackageManager
 import android.os.IBinder
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
@@ -15,7 +18,17 @@ import rikka.shizuku.Shizuku
 data class ShizukuStatus(
     val installed: Boolean,
     val running: Boolean,
-    val permissionGranted: Boolean
+    val permissionGranted: Boolean,
+    val serviceBound: Boolean = false,
+    val diagnosticMessage: String = ""
+)
+
+data class RishDiagnostics(
+    val shizukuRunning: Boolean,
+    val shizukuAuthorized: Boolean,
+    val nativeUserServiceReady: Boolean,
+    val uidEnvironmentNote: String,
+    val message: String
 )
 
 data class GrantStepResult(
@@ -35,6 +48,9 @@ class ShizukuBridge(
     private var shellService: IShizukuShellService? = null
     private var bindingDeferred: CompletableDeferred<IShizukuShellService?>? = null
 
+    private val _statusFlow = MutableStateFlow(ShizukuStatus(installed = false, running = false, permissionGranted = false))
+    val statusFlow: StateFlow<ShizukuStatus> = _statusFlow.asStateFlow()
+
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(context.packageName, ShizukuShellService::class.java.name))
             .daemon(false)
@@ -48,24 +64,42 @@ class ShizukuBridge(
             val stub = IShizukuShellService.Stub.asInterface(service)
             shellService = stub
             bindingDeferred?.complete(stub)
+            refreshStatus()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             shellService = null
+            refreshStatus()
         }
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
         shellService = null
         bindingDeferred?.complete(null)
+        refreshStatus()
+    }
+
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        refreshStatus()
+    }
+
+    private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { requestCode, _ ->
+        if (requestCode == SHIZUKU_REQUEST_CODE) {
+            refreshStatus()
+        }
     }
 
     init {
         runCatching { Shizuku.addBinderDeadListener(binderDeadListener) }
+        runCatching { Shizuku.addBinderReceivedListenerSticky(binderReceivedListener) }
+        runCatching { Shizuku.addRequestPermissionResultListener(permissionResultListener) }
+        refreshStatus()
     }
 
     fun release() {
         runCatching { Shizuku.removeBinderDeadListener(binderDeadListener) }
+        runCatching { Shizuku.removeBinderReceivedListener(binderReceivedListener) }
+        runCatching { Shizuku.removeRequestPermissionResultListener(permissionResultListener) }
         runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, true) }
         shellService = null
         bindingDeferred = null
@@ -83,11 +117,71 @@ class ShizukuBridge(
         }.getOrDefault(false)
     }
 
-    fun getStatus(): ShizukuStatus = ShizukuStatus(
-        installed = isInstalled(),
-        running = isRunning(),
-        permissionGranted = hasPermission()
-    )
+    fun getStatus(): ShizukuStatus {
+        val installed = isInstalled()
+        val running = isRunning()
+        val granted = if (running) hasPermission() else false
+        val bound = shellService?.asBinder()?.isBinderAlive == true
+        val diag = when {
+            !installed -> "Shizuku app installed nahi hai."
+            !running -> "Shizuku service stopped hai. Wireless Debugging ya ADB se start karo."
+            !granted -> "Shizuku running hai par LYRA ko authorization nahi mila."
+            bound -> "Shizuku UID 2000 AIDL UserService connected hai (Android shell only; Termux dev commands RUN_COMMAND se chalte hain)."
+            else -> "Shizuku authorized hai (UserService on-demand bind hoga)."
+        }
+        return ShizukuStatus(
+            installed = installed,
+            running = running,
+            permissionGranted = granted,
+            serviceBound = bound,
+            diagnosticMessage = diag
+        )
+    }
+
+    fun refreshStatus(): ShizukuStatus {
+        val latest = getStatus()
+        _statusFlow.value = latest
+        return latest
+    }
+
+    /**
+     * Audits Shizuku + native UserService / Rish separation honestly.
+     * Note: Shizuku/Rish runs as UID 2000 (Android shell) and is NOT the Termux dev environment.
+     */
+    suspend fun diagnoseRishAndBridge(): RishDiagnostics {
+        val status = refreshStatus()
+        if (!status.installed) {
+            return RishDiagnostics(
+                shizukuRunning = false,
+                shizukuAuthorized = false,
+                nativeUserServiceReady = false,
+                uidEnvironmentNote = "UID 2000 unavailable (Shizuku not installed).",
+                message = "Shizuku app installed nahi hai. Android shell automation ke liye Shizuku install karo; Termux dev builds independently RUN_COMMAND se chal sakte hain."
+            )
+        }
+        if (!status.running || !status.permissionGranted) {
+            return RishDiagnostics(
+                shizukuRunning = status.running,
+                shizukuAuthorized = status.permissionGranted,
+                nativeUserServiceReady = false,
+                uidEnvironmentNote = "UID 2000 shell is not authorized/running.",
+                message = status.diagnosticMessage
+            )
+        }
+        val (ok, detail) = runFixedCommand("id -u && command -v sh >/dev/null && echo SH_OK")
+        val note = "UID 2000 (Android shell only). Never run Termux Java/Gradle/private binaries via Rish or Shizuku."
+        return RishDiagnostics(
+            shizukuRunning = true,
+            shizukuAuthorized = true,
+            nativeUserServiceReady = ok,
+            uidEnvironmentNote = note,
+            message = if (ok) {
+                "Shizuku AIDL UserService OK (${detail.lines().firstOrNull().orEmpty()}). $note"
+            } else {
+                "Shizuku authorized hai par UserService shell check fail hua: $detail. Rish files (rish / rish_shizuku.dex) Termux me alag se export hote hain."
+            }
+        )
+    }
 
     fun requestPermission(requestCode: Int = SHIZUKU_REQUEST_CODE): Boolean {
         if (!isRunning()) return false
@@ -249,6 +343,7 @@ class ShizukuBridge(
                 Regex("""\b(reboot|poweroff|shutdown)\b""") to "reboot/poweroff blocked hai.",
                 Regex("""\bsettings\s+put\s+global\b""") to "settings put global blocked hai.",
                 Regex("""(^|[;&|(\s])(su|sudo|tsu)(\s|$)""") to "su/sudo blocked hai.",
+                Regex("""/data/data/com\.termux/""") to "Shizuku/Rish UID 2000 hai; Termux private files/Java/Gradle ko Termux RUN_COMMAND se chalao.",
                 Regex("""/data/data/|/data/user/""") to "Doosre apps ka data access blocked hai."
             )
             for ((pattern, reason) in blockedRules) {

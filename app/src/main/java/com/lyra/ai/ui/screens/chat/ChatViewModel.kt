@@ -4,6 +4,11 @@ import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.lyra.ai.core.coding.CodingAssistant
+import com.lyra.ai.core.coding.CodingUiState
+import com.lyra.ai.core.coding.DevJobManager
+import com.lyra.ai.core.coding.DevJobRecord
+import com.lyra.ai.core.coding.DevMode
 import com.lyra.ai.core.data.AttachmentReader
 import com.lyra.ai.core.data.ChatRepository
 import com.lyra.ai.core.data.MemoryCategory
@@ -16,6 +21,8 @@ import com.lyra.ai.core.llm.LlmMessage
 import com.lyra.ai.core.llm.LlmRouter
 import com.lyra.ai.core.llm.StreamEvent
 import com.lyra.ai.core.security.ApiKeyStore
+import com.lyra.ai.core.shizuku.ShizukuBridge
+import com.lyra.ai.core.termux.TermuxBridge
 import com.lyra.ai.core.tools.TaskDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -41,7 +48,11 @@ data class ChatUiState(
     val statusText: String = "LYRA is live",
     val hasKey: Boolean = false,
     val errorBanner: String? = null,
-    val agentToolsEnabled: Boolean = true
+    val agentToolsEnabled: Boolean = true,
+    val devPanelExpanded: Boolean = false,
+    val lastBridgeCheck: String? = null,
+    val termuxReady: Boolean = false,
+    val shizukuReady: Boolean = false
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -51,8 +62,18 @@ class ChatViewModel(
     private val prefsRepo: PreferencesRepository,
     private val apiKeyStore: ApiKeyStore,
     private val llmRouter: LlmRouter,
-    private val taskDispatcher: TaskDispatcher? = null
+    private val taskDispatcher: TaskDispatcher? = null,
+    private val codingAssistant: CodingAssistant? = null,
+    private val devJobManager: DevJobManager? = null,
+    private val termuxBridge: TermuxBridge? = null,
+    private val shizukuBridge: ShizukuBridge? = null
 ) : ViewModel() {
+
+    val codingState: StateFlow<CodingUiState> = codingAssistant?.state
+        ?: MutableStateFlow(CodingUiState())
+
+    val devJobs: StateFlow<List<DevJobRecord>> = devJobManager?.jobs
+        ?: MutableStateFlow(emptyList())
 
     private val activeSessionIdFlow = MutableStateFlow(-1L)
     private val localState = MutableStateFlow(ChatUiState())
@@ -93,6 +114,14 @@ class ChatViewModel(
     init {
         viewModelScope.launch {
             activeSessionIdFlow.value = chatRepo.getOrCreateActiveSession()
+            refreshBridgeHealth()
+        }
+        shizukuBridge?.let { bridge ->
+            viewModelScope.launch {
+                bridge.statusFlow.collect { st ->
+                    localState.update { it.copy(shizukuReady = st.running && st.permissionGranted) }
+                }
+            }
         }
         // Forward background TaskDispatcher completion summaries back into active chat thread
         taskDispatcher?.let { dispatcher ->
@@ -115,6 +144,76 @@ class ChatViewModel(
 
     fun toggleAgentTools() {
         localState.update { it.copy(agentToolsEnabled = !it.agentToolsEnabled) }
+    }
+
+    fun toggleDevPanel() {
+        localState.update { it.copy(devPanelExpanded = !it.devPanelExpanded) }
+    }
+
+    fun setDevMode(mode: DevMode) {
+        codingAssistant?.setDevMode(mode)
+    }
+
+    fun pauseDevJob() {
+        codingAssistant?.pause()
+    }
+
+    fun resumeDevJob() {
+        codingAssistant?.resume()
+    }
+
+    fun cancelDevJob() {
+        codingAssistant?.stop()
+    }
+
+    fun refreshBridgeHealth() {
+        val termuxOk = termuxBridge?.let { it.isTermuxInstalled() && it.hasRunCommandPermission() } == true
+        val shizukuOk = shizukuBridge?.getStatus()?.let { it.running && it.permissionGranted } == true
+        localState.update { it.copy(termuxReady = termuxOk, shizukuReady = shizukuOk) }
+    }
+
+    fun runTermuxQuickCheck() {
+        val bridge = termuxBridge ?: return
+        viewModelScope.launch {
+            localState.update { it.copy(devPanelExpanded = true, lastBridgeCheck = "Termux RUN_COMMAND check chal raha hai...") }
+            val diag = bridge.getTermuxDiagnostics()
+            val res = bridge.run("echo LYRA_TEST", timeoutMs = 15_000L)
+            val msg = if (res.ok && res.stdout.contains("LYRA_TEST")) {
+                "Termux OK (${diag.versionName.ifBlank { "installed" }}, ${res.durationMs}ms): ${res.stdout.trim()}"
+            } else {
+                "${diag.compatibilityNote} | ${res.message.ifBlank { res.stderr }}"
+            }
+            localState.update {
+                it.copy(
+                    termuxReady = res.ok,
+                    lastBridgeCheck = msg
+                )
+            }
+        }
+    }
+
+    fun runTermuxToolDiscovery() {
+        val bridge = termuxBridge ?: return
+        viewModelScope.launch {
+            localState.update { it.copy(devPanelExpanded = true, lastBridgeCheck = "Termux tools scan ho rahe hain...") }
+            val report = bridge.discoverTools()
+            val msg = report.rawError ?: report.summaryLine()
+            localState.update { it.copy(lastBridgeCheck = msg) }
+        }
+    }
+
+    fun runShizukuCheck() {
+        val bridge = shizukuBridge ?: return
+        viewModelScope.launch {
+            localState.update { it.copy(devPanelExpanded = true, lastBridgeCheck = "Shizuku/Rish check chal raha hai...") }
+            val diag = bridge.diagnoseRishAndBridge()
+            localState.update {
+                it.copy(
+                    shizukuReady = diag.shizukuRunning && diag.shizukuAuthorized,
+                    lastBridgeCheck = diag.message
+                )
+            }
+        }
     }
 
     fun updateInput(text: String) {
@@ -178,7 +277,8 @@ class ChatViewModel(
                 chatRepo.updateSessionTitleIfFirst(sessionId, text.ifBlank { attachment?.name ?: "Nayi baat" })
             }
 
-            // Route obvious executable phone/Termux/web actions directly to TaskDispatcher when enabled.
+            // Route obvious executable phone/Termux/web actions without killing active dev jobs.
+            val devRunning = codingAssistant?.state?.value?.running == true
             val shouldDispatchAction = localState.value.agentToolsEnabled &&
                 attachment == null &&
                 taskDispatcher != null &&
@@ -186,14 +286,25 @@ class ChatViewModel(
 
             if (shouldDispatchAction) {
                 localState.update {
-                    it.copy(input = if (overrideText == null) "" else it.input, pendingAttachment = null, errorBanner = null)
+                    it.copy(
+                        input = if (overrideText == null) "" else it.input,
+                        pendingAttachment = null,
+                        errorBanner = null,
+                        devPanelExpanded = true
+                    )
+                }
+                val note = if (devRunning) {
+                    "Current dev job background me chal raha hai — naya action queue/parallel start kar rahi hoon: \"$text\"."
+                } else {
+                    "Action task shuru kar rahi hoon: \"$text\". Live progress upar panel aur result yahin update hoga."
                 }
                 chatRepo.addMessage(
                     sessionId = sessionId,
                     role = "model",
-                    content = "Action task shuru kar rahi hoon: \"$text\". Completion result yahin update hoga."
+                    content = note
                 )
-                taskDispatcher.dispatch(text)
+                // Never kill an active coding/dev job when dispatching a follow-up action!
+                taskDispatcher.dispatch(text, cancelExisting = !devRunning)
                 if (prefs.autoRememberAfterChat) {
                     extractAndSaveFactsAsync(text, "", prefs, apiKey)
                 }
@@ -223,11 +334,17 @@ class ChatViewModel(
             }
 
             val memoryBlock = memoryStore.buildRelevantMemoryContext(text)
+            val liveDevContext = codingAssistant?.buildLiveContextForChat().orEmpty()
             val systemPrompt = buildString {
                 appendLine(prefs.persona)
                 appendLine(prefs.language.instruction)
                 appendLine(prefs.voicePreset.stylePrompt)
                 if (prefs.userName.isNotBlank()) appendLine("The user's name is ${prefs.userName}.")
+                if (liveDevContext.isNotBlank()) {
+                    appendLine()
+                    appendLine(liveDevContext)
+                    appendLine("Use the live dev engine context above to answer questions about active builds, files, progress, errors, or APKs accurately. Never invent file names, progress, or fake command output.")
+                }
                 if (memoryBlock.isNotBlank()) {
                     appendLine()
                     appendLine(memoryBlock)

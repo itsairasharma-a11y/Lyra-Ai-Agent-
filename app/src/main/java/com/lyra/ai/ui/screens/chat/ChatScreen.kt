@@ -86,6 +86,8 @@ fun ChatScreen(
     onOpenVoiceEngine: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val codingState by viewModel.codingState.collectAsStateWithLifecycle()
+    val devJobs by viewModel.devJobs.collectAsStateWithLifecycle()
     val palette = LyraThemeTokens.palette
     val context = LocalContext.current
     val listState = rememberLazyListState()
@@ -210,6 +212,30 @@ fun ChatScreen(
                 )
             }
         }
+
+        // Unified Dev Mode selector (Build | Plan | Auto) + live Termux/Shizuku indicator
+        DevModeStrip(
+            selectedMode = codingState.devMode,
+            termuxReady = state.termuxReady,
+            shizukuReady = state.shizukuReady,
+            onSelectMode = viewModel::setDevMode,
+            onToggleDevPanel = viewModel::toggleDevPanel
+        )
+
+        // Expandable Live Development Panel integrated directly inside Chat
+        LiveDevPanel(
+            codingState = codingState,
+            latestJob = devJobs.firstOrNull(),
+            expanded = state.devPanelExpanded,
+            lastBridgeCheck = state.lastBridgeCheck,
+            onToggleExpand = viewModel::toggleDevPanel,
+            onPause = viewModel::pauseDevJob,
+            onResume = viewModel::resumeDevJob,
+            onCancel = viewModel::cancelDevJob,
+            onRunTermuxCheck = viewModel::runTermuxQuickCheck,
+            onRunShizukuCheck = viewModel::runShizukuCheck,
+            onDiscoverTools = viewModel::runTermuxToolDiscovery
+        )
 
         // Error banner
         if (state.errorBanner != null) {
