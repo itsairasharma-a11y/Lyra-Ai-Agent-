@@ -128,14 +128,17 @@ fun LyraAppRoot(container: AppContainer) {
                             container.codingAssistant,
                             container.devJobManager,
                             container.termuxBridge,
-                            container.shizukuBridge
+                            container.shizukuBridge,
+                            container.unifiedMemory
                         ) as T
                     modelClass.isAssignableFrom(YaadeinViewModel::class.java) ->
                         YaadeinViewModel(
                             container.memoryStore,
                             container.routineStore,
                             container.prefsRepo,
-                            container.taskDispatcher
+                            container.taskDispatcher,
+                            container.unifiedMemory,
+                            container.chatRepo
                         ) as T
                     modelClass.isAssignableFrom(SettingsViewModel::class.java) ->
                         SettingsViewModel(

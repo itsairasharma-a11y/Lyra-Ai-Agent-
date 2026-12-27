@@ -349,7 +349,14 @@ class LyraLiveService : Service() {
             )
         }
 
-        val memoryCtx = app.memoryStore.buildSystemMemoryContext()
+        val activeSessionId = app.chatRepo.getOrCreateActiveSession()
+        val activeProject = app.codingAssistant.state.value.activeProject
+        val memoryCtx = app.unifiedMemory.buildUnifiedContext(
+            query = app.codingAssistant.state.value.goal,
+            activeProject = activeProject,
+            activeSessionId = activeSessionId
+        )
+        val liveDevCtx = app.codingAssistant.buildLiveContextForChat()
         val speedNote = when {
             prefs.speakingSpeed <= 0.85f -> "Speak at a slightly slower, relaxed pace."
             prefs.speakingSpeed >= 1.2f -> "Speak briskly and energetically at a slightly faster pace."
@@ -362,13 +369,16 @@ class LyraLiveService : Service() {
             appendLine(prefs.voiceStyle.prompt)
             if (speedNote.isNotBlank()) appendLine(speedNote)
             if (prefs.userName.isNotBlank()) appendLine("User's name: ${prefs.userName}.")
-            appendLine("Use dispatch_tasks for phone actions, get_task_status for progress, stop_all_tasks to cancel, and go_to_sleep when user says bye/sleep.")
+            appendLine("Use dispatch_tasks for phone/Termux actions, get_task_status for progress, stop_all_tasks to cancel, and go_to_sleep when user says bye/sleep.")
+            appendLine("You share one unified session with Text Chat. Never re-ask for context already listed below.")
+            if (liveDevCtx.isNotBlank()) appendLine(liveDevCtx)
             if (memoryCtx.isNotBlank()) appendLine(memoryCtx)
         }.trim()
 
         val toolHandler = object : LiveToolHandler {
             override fun dispatchTasks(goal: String): String {
-                app.taskDispatcher.dispatch(goal)
+                val devRunning = app.codingAssistant.state.value.running
+                app.taskDispatcher.dispatch(goal, cancelExisting = !devRunning)
                 return "Tasks started for: $goal"
             }
 
@@ -489,6 +499,26 @@ class LyraLiveService : Service() {
 
             override fun onTurnComplete() {
                 shouldResetTranscript = true
+                // Persist both finalized voice transcripts into the SAME shared Chat session
+                val userSpoken = synchronized(userTranscriptBuffer) {
+                    val s = userTranscriptBuffer.toString().trim()
+                    userTranscriptBuffer.setLength(0)
+                    s
+                }
+                val modelSpoken = synchronized(transcriptBuffer) {
+                    transcriptBuffer.toString().trim()
+                }
+                if (userSpoken.isNotEmpty() || modelSpoken.isNotEmpty()) {
+                    serviceScope.launch {
+                        val sid = app.chatRepo.getOrCreateActiveSession()
+                        if (userSpoken.isNotEmpty()) {
+                            app.chatRepo.addVoiceTurnIfNew(sid, "user", userSpoken)
+                        }
+                        if (modelSpoken.isNotEmpty()) {
+                            app.chatRepo.addVoiceTurnIfNew(sid, "model", modelSpoken)
+                        }
+                    }
+                }
                 if (_snapshot.value.state == LiveVoiceState.SPEAKING) {
                     updateSnapshot { it.copy(state = LiveVoiceState.LISTENING, amplitude = 0f, statusDetail = "Sun rahi hoon...") }
                     updateOverlayThrottled(LiveVoiceState.LISTENING, 0.15f, force = true)

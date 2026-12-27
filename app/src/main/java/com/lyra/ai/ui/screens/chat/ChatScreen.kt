@@ -35,9 +35,16 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Menu
+import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.MicOff
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Stop
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
+import com.lyra.ai.core.voice.LiveVoiceState
+import com.lyra.ai.core.voice.LyraLiveService
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -88,11 +95,27 @@ fun ChatScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val codingState by viewModel.codingState.collectAsStateWithLifecycle()
     val devJobs by viewModel.devJobs.collectAsStateWithLifecycle()
+    val liveSnap by LyraLiveService.snapshot.collectAsStateWithLifecycle()
     val palette = LyraThemeTokens.palette
     val context = LocalContext.current
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     var showHistory by remember { mutableStateOf(false) }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            LyraLiveService.sendAction(context, LyraLiveService.ACTION_START)
+        }
+    }
+
+    val liveActive = liveSnap.isServiceRunning && liveSnap.state in setOf(
+        LiveVoiceState.CONNECTING,
+        LiveVoiceState.LISTENING,
+        LiveVoiceState.THINKING,
+        LiveVoiceState.SPEAKING
+    )
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -439,7 +462,35 @@ fun ChatScreen(
                 )
             }
 
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(4.dp))
+
+            // Seamless Text <-> Gemini Live Voice switch in the SAME conversation
+            IconButton(
+                onClick = {
+                    if (liveActive) {
+                        LyraLiveService.sendAction(context, LyraLiveService.ACTION_STOP)
+                    } else {
+                        val hasMic = ContextCompat.checkSelfPermission(
+                            context, Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (hasMic) {
+                            LyraLiveService.sendAction(context, LyraLiveService.ACTION_START)
+                        } else {
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+                },
+                modifier = Modifier.testTag("chat_live_voice_toggle")
+            ) {
+                Icon(
+                    imageVector = if (liveActive) Icons.Outlined.MicOff else Icons.Outlined.Mic,
+                    contentDescription = if (liveActive) "Stop Gemini Live voice" else "Start Gemini Live voice in this chat",
+                    tint = if (liveActive) palette.error else palette.accentEnd,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.width(2.dp))
 
             val canSend = state.isStreaming || state.input.isNotBlank() || state.pendingAttachment != null
             Box(

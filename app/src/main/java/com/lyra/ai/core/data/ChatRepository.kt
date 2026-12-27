@@ -5,6 +5,9 @@ import com.lyra.ai.core.data.db.ChatSessionEntity
 import com.lyra.ai.core.data.db.LyraDao
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -17,19 +20,69 @@ class ChatRepository(
 ) {
     val sessionsFlow: Flow<List<ChatSessionEntity>> = dao.observeSessions()
 
+    private val _activeSessionId = MutableStateFlow(-1L)
+    val activeSessionId: StateFlow<Long> = _activeSessionId.asStateFlow()
+
+    fun setActiveSession(sessionId: Long) {
+        if (sessionId > 0L) _activeSessionId.value = sessionId
+    }
+
     fun observeMessages(sessionId: Long): Flow<List<ChatMessageEntity>> =
         dao.observeMessages(sessionId)
 
     suspend fun getOrCreateActiveSession(): Long = withContext(Dispatchers.IO) {
-        dao.getLatestSession()?.id ?: dao.insertSession(ChatSessionEntity(title = "Nayi baat"))
+        val current = _activeSessionId.value
+        val id = if (current > 0L) current
+        else dao.getLatestSession()?.id ?: dao.insertSession(ChatSessionEntity(title = "Nayi baat"))
+        _activeSessionId.value = id
+        id
     }
 
     suspend fun createNewSession(title: String = "Nayi baat"): Long = withContext(Dispatchers.IO) {
-        dao.insertSession(ChatSessionEntity(title = title))
+        val id = dao.insertSession(ChatSessionEntity(title = title))
+        _activeSessionId.value = id
+        id
+    }
+
+    suspend fun getAllSessionsCount(): Int = withContext(Dispatchers.IO) {
+        dao.getAllSessions().size
     }
 
     suspend fun getMessages(sessionId: Long): List<ChatMessageEntity> =
         withContext(Dispatchers.IO) { dao.getMessagesForSession(sessionId) }
+
+    /**
+     * Compact recent transcript shared with Gemini Live so switching Text -> Voice
+     * preserves immediate conversation context with zero re-explaining.
+     */
+    suspend fun buildRecentTranscriptContext(sessionId: Long, limit: Int = 8): String =
+        withContext(Dispatchers.IO) {
+            val msgs = dao.getMessagesForSession(sessionId)
+                .filter { !it.isError && it.content.isNotBlank() }
+                .takeLast(limit)
+            if (msgs.isEmpty()) return@withContext ""
+            msgs.joinToString("\n") { m ->
+                val speaker = if (m.role == "user") "User" else "LYRA"
+                "$speaker: ${m.content.replace("\n", " ").take(200)}"
+            }
+        }
+
+    /**
+     * Appends a finalized Gemini Live voice turn to the shared session while preventing
+     * duplicate messages on reconnects or repeated turnComplete callbacks.
+     */
+    suspend fun addVoiceTurnIfNew(sessionId: Long, role: String, transcript: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val clean = transcript.trim()
+            if (sessionId <= 0L || clean.isEmpty()) return@withContext false
+            val lastSameRole = dao.getMessagesForSession(sessionId)
+                .lastOrNull { it.role == role }
+            if (lastSameRole != null && lastSameRole.content.removePrefix("[Voice] ").trim().equals(clean, ignoreCase = true)) {
+                return@withContext false
+            }
+            addMessage(sessionId = sessionId, role = role, content = "[Voice] $clean")
+            true
+        }
 
     suspend fun addMessage(
         sessionId: Long,

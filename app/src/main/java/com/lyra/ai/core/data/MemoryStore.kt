@@ -1,5 +1,6 @@
 package com.lyra.ai.core.data
 
+import com.lyra.ai.core.coding.SecretRedactor
 import com.lyra.ai.core.data.db.LyraDao
 import com.lyra.ai.core.data.db.MemoryEntryEntity
 import com.lyra.ai.core.security.ApiKeyStore
@@ -66,18 +67,38 @@ class MemoryStore(
 
     suspend fun addMemory(category: MemoryCategory, text: String): Long = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val clean = if (category == MemoryCategory.LESSON) sanitizeLesson(text) else text.trim()
+            if (UnifiedMemoryEngine.containsRawSecret(text)) return@withLock -1L
+            val base = if (category == MemoryCategory.LESSON) sanitizeLesson(text) else text.trim()
+            val clean = SecretRedactor.redact(base)
             if (clean.isEmpty()) return@withLock -1L
 
+            val allExisting = dao.getAllMemories()
             // Deduplicate case-insensitively inside same category
-            val existing = dao.getAllMemories().firstOrNull { entity ->
+            val existing = allExisting.firstOrNull { entity ->
                 entity.category == category.name &&
                     keyStore.decryptText(entity.encryptedContent)?.equals(clean, ignoreCase = true) == true
             }
             if (existing != null) return@withLock existing.id
 
+            // Replace contradicting key:value fact inside same category (e.g., "language: Java" -> "language: Kotlin")
+            val contradicting = allExisting.firstOrNull { entity ->
+                entity.category == category.name &&
+                    keyStore.decryptText(entity.encryptedContent)?.let { old ->
+                        UnifiedMemoryEngine.isLikelyContradiction(old, clean)
+                    } == true
+            }
             val now = System.currentTimeMillis()
             val enc = keyStore.encryptText(clean)
+            if (contradicting != null) {
+                dao.updateMemory(
+                    contradicting.copy(
+                        encryptedContent = enc,
+                        updatedAt = now
+                    )
+                )
+                return@withLock contradicting.id
+            }
+
             dao.insertMemory(
                 MemoryEntryEntity(
                     category = category.name,
@@ -92,7 +113,9 @@ class MemoryStore(
     suspend fun updateMemory(id: Long, category: MemoryCategory, text: String, createdAt: Long) =
         withContext(Dispatchers.IO) {
             mutex.withLock {
-                val clean = if (category == MemoryCategory.LESSON) sanitizeLesson(text) else text.trim()
+                if (UnifiedMemoryEngine.containsRawSecret(text)) return@withLock
+                val base = if (category == MemoryCategory.LESSON) sanitizeLesson(text) else text.trim()
+                val clean = SecretRedactor.redact(base)
                 if (clean.isEmpty()) return@withLock
                 val enc = keyStore.encryptText(clean)
                 dao.updateMemory(

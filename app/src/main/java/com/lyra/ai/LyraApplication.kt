@@ -10,6 +10,7 @@ import java.io.File
 import com.lyra.ai.core.data.JournalStore
 import com.lyra.ai.core.data.MemoryStore
 import com.lyra.ai.core.data.NotificationsStore
+import com.lyra.ai.core.data.UnifiedMemoryEngine
 import com.lyra.ai.core.data.PreferencesRepository
 import com.lyra.ai.core.data.RoutineStore
 import com.lyra.ai.core.data.db.LyraDatabase
@@ -94,6 +95,15 @@ class AppContainer(application: Application) {
 
     // Persistent background dev job manager
     val devJobManager = DevJobManager(File(application.filesDir, "lyra_dev_jobs.json"))
+
+    // Unified 5-layer memory engine (wraps existing Room, MemoryStore, ChatRepository, DevJobManager)
+    val unifiedMemory = UnifiedMemoryEngine(
+        dao = database.lyraDao(),
+        memoryStore = memoryStore,
+        chatRepo = chatRepo,
+        devJobManager = devJobManager,
+        projectStorageFile = File(application.filesDir, "lyra_project_memory.tsv")
+    )
 
     // Phase 5 coding assistant over Termux
     val codingAssistant = CodingAssistant(

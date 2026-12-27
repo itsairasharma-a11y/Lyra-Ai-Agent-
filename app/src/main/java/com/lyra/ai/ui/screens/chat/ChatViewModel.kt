@@ -15,6 +15,7 @@ import com.lyra.ai.core.data.MemoryCategory
 import com.lyra.ai.core.data.MemoryStore
 import com.lyra.ai.core.data.PreferencesRepository
 import com.lyra.ai.core.data.SelectedAttachment
+import com.lyra.ai.core.data.UnifiedMemoryEngine
 import com.lyra.ai.core.data.db.ChatMessageEntity
 import com.lyra.ai.core.data.db.ChatSessionEntity
 import com.lyra.ai.core.llm.LlmMessage
@@ -66,7 +67,8 @@ class ChatViewModel(
     private val codingAssistant: CodingAssistant? = null,
     private val devJobManager: DevJobManager? = null,
     private val termuxBridge: TermuxBridge? = null,
-    private val shizukuBridge: ShizukuBridge? = null
+    private val shizukuBridge: ShizukuBridge? = null,
+    private val unifiedMemory: UnifiedMemoryEngine? = null
 ) : ViewModel() {
 
     val codingState: StateFlow<CodingUiState> = codingAssistant?.state
@@ -113,8 +115,31 @@ class ChatViewModel(
 
     init {
         viewModelScope.launch {
-            activeSessionIdFlow.value = chatRepo.getOrCreateActiveSession()
+            val sid = chatRepo.getOrCreateActiveSession()
+            activeSessionIdFlow.value = sid
+            chatRepo.setActiveSession(sid)
+            unifiedMemory?.updateShortTerm(activeSessionId = sid)
             refreshBridgeHealth()
+        }
+        // Keep ChatViewModel synced if another component switches active session
+        viewModelScope.launch {
+            chatRepo.activeSessionId.collect { sid ->
+                if (sid > 0L && sid != activeSessionIdFlow.value) {
+                    activeSessionIdFlow.value = sid
+                }
+            }
+        }
+        codingAssistant?.let { coder ->
+            viewModelScope.launch {
+                coder.state.collect { cs ->
+                    unifiedMemory?.updateShortTerm(
+                        activeSessionId = activeSessionIdFlow.value,
+                        activeProject = cs.activeProject,
+                        currentGoal = cs.goal,
+                        activeTaskStatus = cs.statusLine
+                    )
+                }
+            }
         }
         shizukuBridge?.let { bridge ->
             viewModelScope.launch {
@@ -335,6 +360,11 @@ class ChatViewModel(
 
             val memoryBlock = memoryStore.buildRelevantMemoryContext(text)
             val liveDevContext = codingAssistant?.buildLiveContextForChat().orEmpty()
+            val unifiedBlock = unifiedMemory?.buildUnifiedContext(
+                query = text,
+                activeProject = codingAssistant?.state?.value?.activeProject.orEmpty(),
+                activeSessionId = sessionId
+            ).orEmpty()
             val systemPrompt = buildString {
                 appendLine(prefs.persona)
                 appendLine(prefs.language.instruction)
@@ -345,7 +375,10 @@ class ChatViewModel(
                     appendLine(liveDevContext)
                     appendLine("Use the live dev engine context above to answer questions about active builds, files, progress, errors, or APKs accurately. Never invent file names, progress, or fake command output.")
                 }
-                if (memoryBlock.isNotBlank()) {
+                if (unifiedBlock.isNotBlank()) {
+                    appendLine()
+                    appendLine(unifiedBlock)
+                } else if (memoryBlock.isNotBlank()) {
                     appendLine()
                     appendLine(memoryBlock)
                 }
@@ -449,12 +482,19 @@ class ChatViewModel(
 
     fun startNewSession() {
         stopStreaming()
-        viewModelScope.launch { activeSessionIdFlow.value = chatRepo.createNewSession("Nayi baat") }
+        viewModelScope.launch {
+            val sid = chatRepo.createNewSession("Nayi baat")
+            activeSessionIdFlow.value = sid
+            chatRepo.setActiveSession(sid)
+            unifiedMemory?.updateShortTerm(activeSessionId = sid, currentGoal = "", activeTaskStatus = "New session")
+        }
     }
 
     fun selectSession(sessionId: Long) {
         stopStreaming()
         activeSessionIdFlow.value = sessionId
+        chatRepo.setActiveSession(sessionId)
+        unifiedMemory?.updateShortTerm(activeSessionId = sessionId)
     }
 
     fun deleteSession(sessionId: Long) {
