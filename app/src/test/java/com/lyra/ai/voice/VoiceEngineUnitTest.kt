@@ -198,7 +198,17 @@ class VoiceEngineUnitTest {
             discovered = emptyList()
         )
         assertTrue(emptyRestCandidates.size >= 4)
+        assertTrue("gemini-4-live" in emptyRestCandidates)
+        assertTrue("gemini-3.5-flash-live" in emptyRestCandidates)
         assertTrue("gemini-3.1-flash-live-preview" in emptyRestCandidates)
+        assertTrue("gemini-3.1-flash-live" in emptyRestCandidates)
+
+        val menuIds = GeminiLiveClient.LIVE_VOICE_MODELS.map { it.id }
+        assertTrue("gemini-4-live" in menuIds)
+        assertTrue("gemini-3.8-live" in menuIds)
+        assertTrue("gemini-3.5-flash-live" in menuIds)
+        assertTrue("gemini-3.1-flash-live-preview" in menuIds)
+        assertTrue("gemini-3.1-flash-live" in menuIds)
     }
 
     @Test

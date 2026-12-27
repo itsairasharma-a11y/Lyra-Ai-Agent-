@@ -1211,7 +1211,7 @@ class GeminiLiveClient(
         private const val PROBE_TIMEOUT_MS = 6_500L
         private const val NARRATION_TIMEOUT_MS = 16_000L
         private const val MAX_MODEL_PAGES = 5
-        private const val MAX_WS_PROBE_CANDIDATES = 8
+        private const val MAX_WS_PROBE_CANDIDATES = 10
 
         const val GO_AWAY_CODE = 1001
         const val IDLE_SLEEP_TIMEOUT_MS = 120_000L // 2 minutes
@@ -1291,23 +1291,25 @@ class GeminiLiveClient(
         private fun liveModelPriority(id: String): Int {
             val lower = id.lowercase()
             return when {
-                lower == "gemini-3.8-live" -> 0
-                lower.contains("3.8-live-extended-thinking") -> 1
-                lower.contains("3.8-live") -> 2
-                lower.contains("3.5-flash-live") -> 3
-                lower.contains("3.1-flash-live-preview") -> 4
-                lower.contains("3.1-flash-live") -> 5
-                lower.contains("3-flash-live") -> 6
-                lower.contains("4-live") -> 7
-                lower == "gemini-2.5-flash-native-audio-preview-12-2025" -> 8
-                lower == "gemini-2.5-flash-native-audio-latest" -> 9
-                lower.contains("2.5-flash-native-audio") -> 10
-                lower.contains("live-2.5-flash-native-audio") -> 11
-                lower.contains("live-2.5") -> 12
-                lower.contains("native-audio") -> 13
-                lower == "gemini-live-1" -> 14
-                lower.contains("flash") -> 15
-                else -> 16
+                lower == "gemini-4-live" -> 0
+                lower.contains("4-live") -> 1
+                lower == "gemini-3.8-live" -> 2
+                lower.contains("3.8-live-extended-thinking") -> 3
+                lower.contains("3.8-live") -> 4
+                lower == "gemini-3.5-flash-live" || lower == "gemini-3.5-live" -> 5
+                lower.contains("3.5-flash-live") || lower.contains("3.5-live") -> 6
+                lower == "gemini-3.1-flash-live-preview" -> 7
+                lower.contains("3.1-flash-live") || lower.contains("3.1-live") -> 8
+                lower.contains("3-flash-live") -> 9
+                lower == "gemini-2.5-flash-native-audio-preview-12-2025" -> 10
+                lower == "gemini-2.5-flash-native-audio-latest" -> 11
+                lower.contains("2.5-flash-native-audio") -> 12
+                lower.contains("live-2.5-flash-native-audio") -> 13
+                lower.contains("live-2.5") -> 14
+                lower.contains("native-audio") -> 15
+                lower == "gemini-live-1" -> 16
+                lower.contains("flash") -> 17
+                else -> 18
             }
         }
 
@@ -1336,14 +1338,16 @@ class GeminiLiveClient(
          * Official + requested Live model fallback chain used whenever REST metadata is empty or a selected ID is unavailable.
          */
         val KNOWN_LIVE_FALLBACKS = listOf(
+            "gemini-4-live",
             "gemini-3.8-live",
+            "gemini-3.5-flash-live",
             "gemini-3.1-flash-live-preview",
+            "gemini-3.1-flash-live",
             "gemini-2.5-flash-native-audio-preview-12-2025",
             "gemini-2.5-flash-native-audio-latest",
             "gemini-live-2.5-flash-native-audio",
             "gemini-live-2.5-flash-preview-native-audio-09-2025",
-            "gemini-live-1",
-            "gemini-4-live"
+            "gemini-live-1"
         )
 
         data class LiveVoiceModelOption(
@@ -1358,11 +1362,13 @@ class GeminiLiveClient(
         )
 
         val LIVE_VOICE_MODELS = listOf(
-            LiveVoiceModelOption("gemini-3.8-live", "3.8 Live ★", "Auto-fallback if N/A"),
-            LiveVoiceModelOption("gemini-3.1-flash-live-preview", "3.1 Flash Live", "Official Live Preview"),
+            LiveVoiceModelOption("gemini-4-live", "4 Live", "Next-Gen · Auto-fallback"),
+            LiveVoiceModelOption("gemini-3.8-live", "3.8 Live ★", "Flagship · Auto-fallback"),
+            LiveVoiceModelOption("gemini-3.5-flash-live", "3.5 Live", "Fast Real-Time Audio"),
+            LiveVoiceModelOption("gemini-3.1-flash-live-preview", "3.1 Live Preview", "Official Live Preview"),
+            LiveVoiceModelOption("gemini-3.1-flash-live", "3.1 Live", "Stable 3.1 Alias"),
             LiveVoiceModelOption("gemini-2.5-flash-native-audio-preview-12-2025", "2.5 Native Audio", "Stable Human Voice"),
             LiveVoiceModelOption("gemini-2.5-flash-native-audio-latest", "2.5 Native Latest", "Official Live Alias"),
-            LiveVoiceModelOption("gemini-3.5-flash-live", "3.5 Flash Live", "Fast Real-Time Audio"),
             LiveVoiceModelOption(AUTO_LIVE_MODEL, "Auto (Best Live)", "Probe & pick working")
         )
 
