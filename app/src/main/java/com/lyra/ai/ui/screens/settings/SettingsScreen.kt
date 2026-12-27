@@ -423,7 +423,7 @@ fun SettingsScreen(
             item {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "LYRA AI · Version ${FeatureFlags.APP_VERSION_NAME}",
+                    text = "LYRA AI · Version ${FeatureFlags.APP_VERSION_NAME} (build ${FeatureFlags.APP_VERSION_CODE})",
                     style = MaterialTheme.typography.bodyMedium,
                     color = palette.textSecondary,
                     textAlign = TextAlign.Center,

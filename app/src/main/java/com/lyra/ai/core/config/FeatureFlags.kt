@@ -1,5 +1,7 @@
 package com.lyra.ai.core.config
 
+import com.example.BuildConfig
+
 /**
  * Central feature flags. Any feature not fully implemented in the current phase
  * remains false so it is hidden from the UI (never shown as a dead button).
@@ -39,5 +41,9 @@ object FeatureFlags {
     // Phase 5 — Enabled
     const val ENABLE_CODING_ASSISTANT = true
 
-    const val APP_VERSION_NAME = "0.6.0-phase5"
+    val APP_VERSION_NAME: String
+        get() = BuildConfig.VERSION_NAME
+
+    val APP_VERSION_CODE: Int
+        get() = BuildConfig.VERSION_CODE
 }
