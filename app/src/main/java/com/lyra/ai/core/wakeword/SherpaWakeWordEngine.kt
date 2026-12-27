@@ -368,14 +368,20 @@ class SherpaWakeWordEngine(
         else -> null
     }
 
-    private fun checkSherpaClassAvailable(): Boolean = runCatching {
-        Class.forName("com.k2fsa.sherpa.onnx.KeywordSpotter")
-        true
-    }.getOrDefault(false)
+    private fun checkSherpaClassAvailable(): Boolean = isSherpaClassPresent()
 
     companion object {
         const val SAMPLE_RATE = 16_000
         const val FEATURE_DIM = 80
         const val TRIGGER_COOLDOWN_MS = 2_000L
+
+        internal fun isSherpaClassPresent(): Boolean = runCatching {
+            Class.forName(
+                "com.k2fsa.sherpa.onnx.KeywordSpotter",
+                false,
+                SherpaWakeWordEngine::class.java.classLoader
+            )
+            true
+        }.getOrDefault(false)
     }
 }

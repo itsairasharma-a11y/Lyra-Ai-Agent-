@@ -120,10 +120,12 @@ class VoiceEngineUnitTest {
     }
 
     @Test
-    fun `sherpa wake word engine safely reports missing assets and calibrates threshold`() {
+    fun `sherpa wake word engine reports accurate readiness and calibrates threshold`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val engine = SherpaWakeWordEngine(context)
-        assertFalse(engine.isReady)
+        val expectedReady = WakeModelManager.inspect(context).allRequiredPresent &&
+            SherpaWakeWordEngine.isSherpaClassPresent()
+        assertEquals(expectedReady, engine.isReady)
         assertTrue(engine.statusMessage.isNotBlank())
 
         engine.setSensitivity(0.15f)

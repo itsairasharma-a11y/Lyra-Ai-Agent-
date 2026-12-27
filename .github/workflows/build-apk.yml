@@ -161,7 +161,25 @@ jobs:
           ls app/src/main/assets/kws/joiner*.onnx >/dev/null
 
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --no-daemon
+        run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Print unit test failures
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          files = sorted(glob.glob("app/build/test-results/testDebugUnitTest/*.xml"))
+          for f in files:
+              root = ET.parse(f).getroot()
+              for tc in root.findall("testcase"):
+                  for tag in ("failure", "error"):
+                      el = tc.find(tag)
+                      if el is not None:
+                          print(f"FAIL: {tc.attrib.get('classname')}.{tc.attrib.get('name')}")
+                          print(el.attrib.get("message", ""))
+                          print((el.text or "")[:1500])
+                          print("---")
+          PY
 
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug --no-daemon
