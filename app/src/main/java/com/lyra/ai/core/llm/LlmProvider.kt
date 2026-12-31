@@ -24,6 +24,7 @@ data class LlmMessage(
 sealed interface StreamEvent {
     data class Delta(val text: String) : StreamEvent
     data class Status(val message: String) : StreamEvent
+    data class ModelSelected(val modelId: String) : StreamEvent
     data class Error(val message: String) : StreamEvent
     data object Done : StreamEvent
 }

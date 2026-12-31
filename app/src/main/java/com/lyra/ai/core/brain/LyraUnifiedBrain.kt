@@ -160,13 +160,14 @@ class LyraUnifiedBrain(
         return "All running tasks stopped."
     }
 
-    suspend fun persistVoiceTurn(userSpoken: String, modelSpoken: String) {
+    suspend fun persistVoiceTurn(userSpoken: String, modelSpoken: String, modelId: String? = null) {
         val sid = ensureActiveSessionId()
         if (userSpoken.isNotBlank()) {
             chatRepo.addVoiceTurnIfNew(sid, "user", userSpoken)
         }
         if (modelSpoken.isNotBlank()) {
-            chatRepo.addVoiceTurnIfNew(sid, "model", modelSpoken)
+            val tag = modelId?.trim()?.takeIf { it.isNotBlank() }?.let { "Live · $it" }
+            chatRepo.addVoiceTurnIfNew(sid, "model", modelSpoken, modelUsed = tag)
         }
         clearLivePartials()
     }

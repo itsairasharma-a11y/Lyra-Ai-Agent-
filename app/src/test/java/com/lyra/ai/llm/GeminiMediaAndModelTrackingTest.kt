@@ -1,0 +1,259 @@
+package com.lyra.ai.llm
+
+import com.lyra.ai.core.data.db.ChatMessageEntity
+import com.lyra.ai.core.llm.GeminiMediaClient
+import com.lyra.ai.core.llm.GeminiMediaClient.Companion.VideoPollOutcome
+import com.lyra.ai.core.llm.StreamEvent
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+@RunWith(RobolectricTestRunner::class)
+class GeminiMediaAndModelTrackingTest {
+
+    @Test
+    fun parseGeneratedImageResponse_handlesInlineDataAndSkipsThoughtParts() {
+        val body = """
+            {
+              "candidates": [
+                {
+                  "content": {
+                    "parts": [
+                      {
+                        "thought": true,
+                        "inlineData": {
+                          "mimeType": "image/png",
+                          "data": "VEhPVUdIVF9JTUFHRQ=="
+                        }
+                      },
+                      {
+                        "text": "Yeh rahi aapki sunset image."
+                      },
+                      {
+                        "inlineData": {
+                          "mimeType": "image/jpeg",
+                          "data": "UkVBTF9JTUFHRQ=="
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = GeminiMediaClient.parseGeneratedImageResponse(body)
+        assertNotNull(parsed)
+        assertEquals("UkVBTF9JTUFHRQ==", parsed?.base64)
+        assertEquals("image/jpeg", parsed?.mimeType)
+        assertEquals("Yeh rahi aapki sunset image.", parsed?.caption)
+    }
+
+    @Test
+    fun parseGeneratedImageResponse_handlesSnakeCaseInlineData() {
+        val body = """
+            {
+              "candidates": [
+                {
+                  "content": {
+                    "parts": [
+                      {
+                        "inline_data": {
+                          "mime_type": "image/webp",
+                          "data": "V0VCUF9EQVRB"
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = GeminiMediaClient.parseGeneratedImageResponse(body)
+        assertNotNull(parsed)
+        assertEquals("V0VCUF9EQVRB", parsed?.base64)
+        assertEquals("image/webp", parsed?.mimeType)
+        assertEquals("", parsed?.caption)
+    }
+
+    @Test
+    fun parseImagenPredictResponse_extractsBytesAndMime() {
+        val body = """
+            {
+              "predictions": [
+                {
+                  "bytesBase64Encoded": "SU1BR0VOX0JZVEVT",
+                  "mimeType": "image/png"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = GeminiMediaClient.parseImagenPredictResponse(body)
+        assertNotNull(parsed)
+        assertEquals("SU1BR0VOX0JZVEVT", parsed?.base64)
+        assertEquals("image/png", parsed?.mimeType)
+    }
+
+    @Test
+    fun parseVideoOperationName_extractsOperationId() {
+        val body = """{ "name": "models/veo-3.1-generate-001/operations/abc123" }"""
+        assertEquals(
+            "models/veo-3.1-generate-001/operations/abc123",
+            GeminiMediaClient.parseVideoOperationName(body)
+        )
+        assertNull(GeminiMediaClient.parseVideoOperationName("""{ "done": false }"""))
+    }
+
+    @Test
+    fun parseVideoOperationPoll_handlesPendingFailedAndCompletedFormats() {
+        val pending = GeminiMediaClient.parseVideoOperationPoll("""{ "done": false }""")
+        assertTrue(pending is VideoPollOutcome.Pending)
+
+        val failed = GeminiMediaClient.parseVideoOperationPoll(
+            """{ "done": true, "error": { "message": "Quota exceeded" } }"""
+        )
+        assertTrue(failed is VideoPollOutcome.Failed)
+        assertEquals("Quota exceeded", (failed as VideoPollOutcome.Failed).message)
+
+        val completedSamplesUri = GeminiMediaClient.parseVideoOperationPoll(
+            """
+            {
+              "done": true,
+              "response": {
+                "generateVideoResponse": {
+                  "generatedSamples": [
+                    {
+                      "video": {
+                        "uri": "https://generativelanguage.googleapis.com/v1beta/files/vid1:download?alt=media",
+                        "mimeType": "video/mp4"
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+            """.trimIndent()
+        )
+        assertTrue(completedSamplesUri is VideoPollOutcome.CompletedUri)
+        assertEquals(
+            "https://generativelanguage.googleapis.com/v1beta/files/vid1:download?alt=media",
+            (completedSamplesUri as VideoPollOutcome.CompletedUri).uri
+        )
+
+        val completedGeneratedVideos = GeminiMediaClient.parseVideoOperationPoll(
+            """
+            {
+              "done": true,
+              "response": {
+                "generatedVideos": [
+                  {
+                    "video": {
+                      "bytesBase64Encoded": "VklERU9fQllURVM=",
+                      "mimeType": "video/mp4"
+                    }
+                  }
+                ]
+              }
+            }
+            """.trimIndent()
+        )
+        assertTrue(completedGeneratedVideos is VideoPollOutcome.CompletedBytes)
+        assertEquals(
+            "VklERU9fQllURVM=",
+            (completedGeneratedVideos as VideoPollOutcome.CompletedBytes).base64
+        )
+
+        val completedPredictions = GeminiMediaClient.parseVideoOperationPoll(
+            """
+            {
+              "done": true,
+              "response": {
+                "predictions": [
+                  {
+                    "bytesBase64Encoded": "UFJFRF9WSUQ=",
+                    "mimeType": "video/mp4"
+                  }
+                ]
+              }
+            }
+            """.trimIndent()
+        )
+        assertTrue(completedPredictions is VideoPollOutcome.CompletedBytes)
+        assertEquals(
+            "UFJFRF9WSUQ=",
+            (completedPredictions as VideoPollOutcome.CompletedBytes).base64
+        )
+    }
+
+    @Test
+    fun isSafeGoogleApisUri_validatesHttpsAndExactGoogleApisDomain() {
+        assertTrue(
+            GeminiMediaClient.isSafeGoogleApisUri(
+                "https://generativelanguage.googleapis.com/v1beta/files/123:download?alt=media"
+            )
+        )
+        assertTrue(GeminiMediaClient.isSafeGoogleApisUri("https://googleapis.com/v1/file"))
+        assertFalse(
+            GeminiMediaClient.isSafeGoogleApisUri(
+                "http://generativelanguage.googleapis.com/v1beta/files/123"
+            )
+        )
+        assertFalse(
+            GeminiMediaClient.isSafeGoogleApisUri(
+                "https://googleapis.com.evil.com/steal"
+            )
+        )
+        assertFalse(GeminiMediaClient.isSafeGoogleApisUri("https://evil-googleapis.com/steal"))
+        assertFalse(GeminiMediaClient.isSafeGoogleApisUri(""))
+    }
+
+    @Test
+    fun buildImageCandidateModels_prioritizesGeminiOverImagenForReferenceEdit() {
+        val discovered = listOf(
+            "imagen-4.0-generate-001",
+            "gemini-2.5-flash-image"
+        )
+        val forEdit = GeminiMediaClient.buildImageCandidateModels(
+            discovered = discovered,
+            hasReferenceImage = true
+        )
+        val firstImagenIdx = forEdit.indexOfFirst { it.startsWith("imagen-") }
+        val lastGeminiIdx = forEdit.indexOfLast { it.startsWith("gemini-") }
+        assertTrue(firstImagenIdx > lastGeminiIdx)
+    }
+
+    @Test
+    fun buildVideoCandidateModels_prioritizesVeo31Stable() {
+        val discovered = listOf(
+            "veo-2.0-generate-001",
+            "veo-3.1-fast-generate-preview",
+            "veo-3.1-generate-001"
+        )
+        val ordered = GeminiMediaClient.buildVideoCandidateModels(discovered)
+        assertEquals("veo-3.1-generate-001", ordered.first())
+    }
+
+    @Test
+    fun chatMessageEntity_and_modelSelectedEvent_preserveModelLabel() {
+        val defaultMsg = ChatMessageEntity(sessionId = 1L, role = "user", content = "Hi")
+        assertNull(defaultMsg.modelUsed)
+
+        val modelMsg = ChatMessageEntity(
+            sessionId = 1L,
+            role = "model",
+            content = "Hello!",
+            modelUsed = "gemini-2.5-flash"
+        )
+        assertEquals("gemini-2.5-flash", modelMsg.modelUsed)
+
+        val event = StreamEvent.ModelSelected("Live · gemini-live-2.5")
+        assertEquals("Live · gemini-live-2.5", event.modelId)
+    }
+}

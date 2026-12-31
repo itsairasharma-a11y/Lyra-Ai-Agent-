@@ -296,6 +296,7 @@ class OpenAiCompatClient(
                         return@flow
                     }
 
+                    emit(StreamEvent.ModelSelected("$providerName · $cleanModel"))
                     val stream = resp.body?.byteStream() ?: run {
                         emit(StreamEvent.Error("Empty stream from $providerName."))
                         return@flow

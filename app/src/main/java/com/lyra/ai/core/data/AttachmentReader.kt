@@ -22,6 +22,7 @@ object AttachmentReader {
 
     private const val MAX_IMAGE_DIM = 1280
     private const val MAX_RAW_BYTES = 10 * 1024 * 1024 // 10 MB safety limit
+    private const val MAX_VIDEO_BYTES = 15 * 1024 * 1024 // 15 MB inline Gemini video limit
 
     suspend fun readFromUri(context: Context, uri: Uri): Result<SelectedAttachment> =
         withContext(Dispatchers.IO) {
@@ -30,6 +31,7 @@ object AttachmentReader {
                 val name = queryFileName(context, uri) ?: "attachment"
                 val detectedMime = resolver.getType(uri) ?: inferMimeFromName(name)
                 val isImage = detectedMime.startsWith("image/")
+                val isVideo = detectedMime.startsWith("video/")
                 val isPdf = detectedMime == "application/pdf" || name.endsWith(".pdf", ignoreCase = true)
                 val isText = detectedMime.startsWith("text/") ||
                     name.endsWith(".md", ignoreCase = true) ||
@@ -42,6 +44,16 @@ object AttachmentReader {
                         val compressed = compressImage(context, uri)
                         val b64 = Base64.encodeToString(compressed, Base64.NO_WRAP)
                         LlmAttachment(name = name, mimeType = "image/jpeg", base64Data = b64)
+                    }
+                    isVideo -> {
+                        val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
+                            ?: error("Video padh nahi paaye.")
+                        require(bytes.size <= MAX_VIDEO_BYTES) {
+                            "Video 15 MB se chhota hona chahiye (abhi ${bytes.size / (1024 * 1024)} MB hai)."
+                        }
+                        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                        val cleanMime = if (detectedMime == "video/*") "video/mp4" else detectedMime
+                        LlmAttachment(name = name, mimeType = cleanMime, base64Data = b64)
                     }
                     isPdf -> {
                         val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
@@ -107,6 +119,10 @@ object AttachmentReader {
             lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
             lower.endsWith(".png") -> "image/png"
             lower.endsWith(".webp") -> "image/webp"
+            lower.endsWith(".mp4") -> "video/mp4"
+            lower.endsWith(".mov") -> "video/quicktime"
+            lower.endsWith(".webm") -> "video/webm"
+            lower.endsWith(".3gp") -> "video/3gpp"
             lower.endsWith(".pdf") -> "application/pdf"
             lower.endsWith(".md") -> "text/markdown"
             lower.endsWith(".txt") -> "text/plain"

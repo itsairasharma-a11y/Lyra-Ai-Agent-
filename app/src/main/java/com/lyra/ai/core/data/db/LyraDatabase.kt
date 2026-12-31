@@ -19,7 +19,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         LyraNotificationEntity::class,
         TouchGuardLogEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class LyraDatabase : RoomDatabase() {
@@ -111,6 +111,12 @@ abstract class LyraDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `chat_messages` ADD COLUMN `modelUsed` TEXT")
+            }
+        }
+
         fun getInstance(context: Context): LyraDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -118,7 +124,7 @@ abstract class LyraDatabase : RoomDatabase() {
                     LyraDatabase::class.java,
                     "lyra_ai.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { INSTANCE = it }
             }

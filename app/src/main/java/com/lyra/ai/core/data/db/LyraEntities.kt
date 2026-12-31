@@ -33,6 +33,7 @@ data class ChatMessageEntity(
     val attachmentName: String? = null,
     val attachmentMime: String? = null,
     val attachmentUri: String? = null,
+    val modelUsed: String? = null,
     val isError: Boolean = false,
     val timestamp: Long = System.currentTimeMillis()
 )

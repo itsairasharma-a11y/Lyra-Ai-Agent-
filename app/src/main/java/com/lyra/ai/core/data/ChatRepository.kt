@@ -71,7 +71,12 @@ class ChatRepository(
      * Appends a finalized Gemini Live voice turn to the shared session while preventing
      * duplicate messages on reconnects or repeated turnComplete callbacks.
      */
-    suspend fun addVoiceTurnIfNew(sessionId: Long, role: String, transcript: String): Boolean =
+    suspend fun addVoiceTurnIfNew(
+        sessionId: Long,
+        role: String,
+        transcript: String,
+        modelUsed: String? = null
+    ): Boolean =
         withContext(Dispatchers.IO) {
             val clean = transcript.trim()
             if (sessionId <= 0L || clean.isEmpty()) return@withContext false
@@ -80,7 +85,12 @@ class ChatRepository(
             if (lastSameRole != null && lastSameRole.content.removePrefix("[Voice] ").trim().equals(clean, ignoreCase = true)) {
                 return@withContext false
             }
-            addMessage(sessionId = sessionId, role = role, content = "[Voice] $clean")
+            addMessage(
+                sessionId = sessionId,
+                role = role,
+                content = "[Voice] $clean",
+                modelUsed = if (role == "model") modelUsed else null
+            )
             true
         }
 
@@ -91,6 +101,7 @@ class ChatRepository(
         attachmentName: String? = null,
         attachmentMime: String? = null,
         attachmentUri: String? = null,
+        modelUsed: String? = null,
         isError: Boolean = false
     ): Long = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
@@ -102,6 +113,7 @@ class ChatRepository(
                 attachmentName = attachmentName,
                 attachmentMime = attachmentMime,
                 attachmentUri = attachmentUri,
+                modelUsed = modelUsed?.takeIf { it.isNotBlank() },
                 isError = isError,
                 timestamp = now
             )
@@ -155,6 +167,7 @@ class ChatRepository(
                         put("content", msg.content)
                         put("attachmentName", msg.attachmentName ?: JSONObject.NULL)
                         put("attachmentMime", msg.attachmentMime ?: JSONObject.NULL)
+                        put("modelUsed", msg.modelUsed ?: JSONObject.NULL)
                         put("isError", msg.isError)
                         put("timestamp", msg.timestamp)
                     }
@@ -233,6 +246,7 @@ class ChatRepository(
                             content = mObj.optString("content", ""),
                             attachmentName = mObj.optString("attachmentName").takeIf { it.isNotBlank() && it != "null" },
                             attachmentMime = mObj.optString("attachmentMime").takeIf { it.isNotBlank() && it != "null" },
+                            modelUsed = mObj.optString("modelUsed").takeIf { it.isNotBlank() && it != "null" },
                             isError = mObj.optBoolean("isError", false),
                             timestamp = mObj.optLong("timestamp", System.currentTimeMillis())
                         )

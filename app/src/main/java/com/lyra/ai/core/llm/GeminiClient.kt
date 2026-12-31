@@ -418,6 +418,7 @@ class GeminiClient(
                                     lastByteMs.set(System.currentTimeMillis())
                                     val code = response.code
                                     if (code in 200..299) {
+                                        emit(StreamEvent.ModelSelected(candidate))
                                         val bodyStream = response.body?.byteStream()
                                         if (bodyStream == null) {
                                             lastError = "Gemini se khaali response aaya."
@@ -564,6 +565,7 @@ class GeminiClient(
                 runCatching {
                     okHttpClient.newCall(req).execute().use { resp ->
                         if (resp.code in 200..299) {
+                            emit(StreamEvent.ModelSelected(extra))
                             val stream = resp.body?.byteStream() ?: return@use
                             BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
                                 var line: String?

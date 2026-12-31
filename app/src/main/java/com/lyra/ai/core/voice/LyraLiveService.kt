@@ -603,8 +603,9 @@ class LyraLiveService : Service() {
                     s
                 }
                 if (userSpoken.isNotEmpty() || modelSpoken.isNotEmpty()) {
+                    val liveModelUsed = _snapshot.value.activeModelId.ifBlank { modelId }
                     serviceScope.launch {
-                        app.unifiedBrain.persistVoiceTurn(userSpoken, modelSpoken)
+                        app.unifiedBrain.persistVoiceTurn(userSpoken, modelSpoken, modelId = liveModelUsed)
                     }
                 } else {
                     app.unifiedBrain.clearLivePartials()

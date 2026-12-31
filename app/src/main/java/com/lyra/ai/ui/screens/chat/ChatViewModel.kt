@@ -13,6 +13,7 @@ import com.lyra.ai.core.coding.DevJobRecord
 import com.lyra.ai.core.coding.DevMode
 import com.lyra.ai.core.data.AttachmentReader
 import com.lyra.ai.core.data.ChatRepository
+import com.lyra.ai.core.data.MediaStorageHelper
 import com.lyra.ai.core.data.MemoryCategory
 import com.lyra.ai.core.data.MemoryStore
 import com.lyra.ai.core.data.PreferencesRepository
@@ -20,6 +21,7 @@ import com.lyra.ai.core.data.SelectedAttachment
 import com.lyra.ai.core.data.UnifiedMemoryEngine
 import com.lyra.ai.core.data.db.ChatMessageEntity
 import com.lyra.ai.core.data.db.ChatSessionEntity
+import com.lyra.ai.core.llm.GeminiMediaClient
 import com.lyra.ai.core.llm.LlmMessage
 import com.lyra.ai.core.llm.LlmProviderType
 import com.lyra.ai.core.llm.LlmRouter
@@ -46,18 +48,27 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 
+enum class ChatMediaMode(val label: String) {
+    CHAT("Chat"),
+    IMAGE("Image"),
+    VIDEO("Video")
+}
+
 data class ChatUiState(
     val activeSessionId: Long = -1L,
     val sessions: List<ChatSessionEntity> = emptyList(),
     val messages: List<ChatMessageEntity> = emptyList(),
     val input: String = "",
     val pendingAttachment: SelectedAttachment? = null,
+    val mediaMode: ChatMediaMode = ChatMediaMode.CHAT,
     val isStreaming: Boolean = false,
     val streamingBuffer: String = "",
+    val streamingModelLabel: String? = null,
     val streamStatusNote: String? = null,
     val statusText: String = "LYRA is live",
     val hasKey: Boolean = false,
     val errorBanner: String? = null,
+    val actionToast: String? = null,
     val canRetry: Boolean = false,
     val agentToolsEnabled: Boolean = true,
     val devPanelExpanded: Boolean = false,
@@ -94,9 +105,11 @@ class ChatViewModel(
 
     private val activeSessionIdFlow = MutableStateFlow(-1L)
     private val localState = MutableStateFlow(ChatUiState())
+    private val mediaClient = GeminiMediaClient()
     private var streamingJob: Job? = null
     private var latestAttachmentInSession: SelectedAttachment? = null
     private var lastFailedPrompt: String? = null
+    private var activeReplyModelLabel: String? = null
 
     private val messagesFlow = activeSessionIdFlow.flatMapLatest { sessionId ->
         if (sessionId <= 0L) flowOf(emptyList())
@@ -117,10 +130,14 @@ class ChatViewModel(
             messages = messages,
             hasKey = hasKey,
             statusText = when {
-                local.isStreaming -> "LYRA likh rahi hai (${prefs.activeProvider.label})..."
+                local.isStreaming && local.mediaMode == ChatMediaMode.IMAGE -> "Gemini Image ban rahi hai..."
+                local.isStreaming && local.mediaMode == ChatMediaMode.VIDEO -> "Gemini Veo video bana raha hai..."
+                local.isStreaming -> "LYRA likh rahi hai (${local.streamingModelLabel ?: prefs.modelFor(prefs.activeProvider)})..."
+                local.mediaMode == ChatMediaMode.IMAGE -> "Image Mode · Gemini"
+                local.mediaMode == ChatMediaMode.VIDEO -> "Video Mode · Gemini Veo"
                 !hasKey -> "${prefs.activeProvider.label} key missing — Settings me jodo"
-                local.agentToolsEnabled -> "LYRA Agent · ${prefs.activeProvider.label}"
-                else -> "LYRA Chat · ${prefs.activeProvider.label}"
+                local.agentToolsEnabled -> "LYRA Agent · ${prefs.modelFor(prefs.activeProvider)}"
+                else -> "LYRA Chat · ${prefs.modelFor(prefs.activeProvider)}"
             }
         )
     }.stateIn(
@@ -175,7 +192,8 @@ class ChatViewModel(
                             sessionId = sid,
                             role = "model",
                             content = "$prefix (${event.goal.take(50)}):\n${event.summary}",
-                            isError = !event.allOk
+                            isError = !event.allOk,
+                            modelUsed = "LYRA Agent"
                         )
                     }
                 }
@@ -265,11 +283,28 @@ class ChatViewModel(
         localState.update { it.copy(errorBanner = null, canRetry = false) }
     }
 
-    fun retryLastPrompt() {
+    fun setMediaMode(mode: ChatMediaMode) {
+        localState.update { it.copy(mediaMode = mode, errorBanner = null, canRetry = false) }
+    }
+
+    fun clearActionToast() {
+        localState.update { it.copy(actionToast = null) }
+    }
+
+    fun saveMediaToGallery(context: Context, uriString: String, displayName: String, mimeType: String) {
+        viewModelScope.launch {
+            MediaStorageHelper.saveToGallery(context, uriString, displayName, mimeType).fold(
+                onSuccess = { msg -> localState.update { it.copy(actionToast = msg) } },
+                onFailure = { err -> localState.update { it.copy(errorBanner = err.message ?: "Gallery save fail hua.") } }
+            )
+        }
+    }
+
+    fun retryLastPrompt(context: Context? = null) {
         val retryText = lastFailedPrompt ?: return
         lastFailedPrompt = null
         localState.update { it.copy(errorBanner = null, canRetry = false) }
-        sendPrompt(overrideText = retryText)
+        sendPrompt(overrideText = retryText, context = context)
     }
 
     fun attachUri(context: Context, uri: Uri) {
@@ -289,10 +324,32 @@ class ChatViewModel(
         localState.update { it.copy(pendingAttachment = null) }
     }
 
-    fun sendPrompt(overrideText: String? = null) {
+    fun sendPrompt(overrideText: String? = null, context: Context? = null) {
         val text = (overrideText ?: localState.value.input).trim()
         val attachment = localState.value.pendingAttachment
+        val currentMode = localState.value.mediaMode
         if ((text.isEmpty() && attachment == null) || localState.value.isStreaming) return
+
+        if (currentMode != ChatMediaMode.CHAT) {
+            if (context == null) {
+                localState.update { it.copy(errorBanner = "Media save karne ke liye app context unavailable hai.") }
+                return
+            }
+            if (text.isEmpty()) {
+                localState.update {
+                    it.copy(
+                        errorBanner = if (currentMode == ChatMediaMode.IMAGE) {
+                            "Image banane ke liye prompt likho."
+                        } else {
+                            "Video banane ke liye prompt likho."
+                        }
+                    )
+                }
+                return
+            }
+            sendMediaPrompt(context, text, attachment, currentMode, clearInput = overrideText == null)
+            return
+        }
 
         viewModelScope.launch {
             val prefs = prefsRepo.getSnapshot()
@@ -351,7 +408,8 @@ class ChatViewModel(
                 chatRepo.addMessage(
                     sessionId = sessionId,
                     role = "model",
-                    content = summary
+                    content = summary,
+                    modelUsed = "LYRA Updater"
                 )
                 LyraLiveService.syncBackgroundMessage("model", summary)
                 return@launch
@@ -381,7 +439,8 @@ class ChatViewModel(
                 chatRepo.addMessage(
                     sessionId = sessionId,
                     role = "model",
-                    content = note
+                    content = note,
+                    modelUsed = "LYRA Agent"
                 )
                 // Never kill an active coding/dev job when dispatching a follow-up action!
                 taskDispatcher.dispatch(text, cancelExisting = !devRunning)
@@ -448,7 +507,14 @@ class ChatViewModel(
                 }
             }.trim()
 
+            val initialModelLabel = if (prefs.activeProvider == LlmProviderType.GEMINI) {
+                prefs.modelFor(prefs.activeProvider)
+            } else {
+                "${prefs.activeProvider.label} · ${prefs.modelFor(prefs.activeProvider)}"
+            }
+            activeReplyModelLabel = initialModelLabel
             val replyBuffer = StringBuilder()
+            localState.update { it.copy(streamingModelLabel = initialModelLabel) }
             streamingJob?.cancel()
             streamingJob = viewModelScope.launch {
                 prefsRepo.incrementUsage()
@@ -462,6 +528,10 @@ class ChatViewModel(
                     thinkingMode = prefs.thinkingMode
                 ).collect { event ->
                     when (event) {
+                        is StreamEvent.ModelSelected -> {
+                            activeReplyModelLabel = event.modelId
+                            localState.update { it.copy(streamingModelLabel = event.modelId) }
+                        }
                         is StreamEvent.Delta -> {
                             replyBuffer.append(event.text)
                             localState.update {
@@ -473,11 +543,18 @@ class ChatViewModel(
                         }
                         is StreamEvent.Error -> {
                             lastFailedPrompt = text
-                            chatRepo.addMessage(sessionId = sessionId, role = "model", content = event.message, isError = true)
+                            chatRepo.addMessage(
+                                sessionId = sessionId,
+                                role = "model",
+                                content = event.message,
+                                modelUsed = activeReplyModelLabel,
+                                isError = true
+                            )
                             localState.update {
                                 it.copy(
                                     isStreaming = false,
                                     streamingBuffer = "",
+                                    streamingModelLabel = null,
                                     streamStatusNote = null,
                                     errorBanner = event.message,
                                     canRetry = text.isNotBlank()
@@ -487,12 +564,23 @@ class ChatViewModel(
                         StreamEvent.Done -> {
                             lastFailedPrompt = null
                             val finalText = replyBuffer.toString().ifBlank { "Mujhe koi jawab nahi mila. Dobara poochho." }
-                            chatRepo.addMessage(sessionId = sessionId, role = "model", content = finalText)
+                            chatRepo.addMessage(
+                                sessionId = sessionId,
+                                role = "model",
+                                content = finalText,
+                                modelUsed = activeReplyModelLabel
+                            )
                             // Keep any active Live session context silently synchronized with this REST chat turn
                             LyraLiveService.syncBackgroundMessage("user", text)
                             LyraLiveService.syncBackgroundMessage("model", finalText)
                             localState.update {
-                                it.copy(isStreaming = false, streamingBuffer = "", streamStatusNote = null, canRetry = false)
+                                it.copy(
+                                    isStreaming = false,
+                                    streamingBuffer = "",
+                                    streamingModelLabel = null,
+                                    streamStatusNote = null,
+                                    canRetry = false
+                                )
                             }
                             if (prefs.autoRememberAfterChat && text.length >= 12) {
                                 extractAndSaveFactsAsync(text, finalText, prefs, apiKey)
@@ -500,6 +588,169 @@ class ChatViewModel(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private fun sendMediaPrompt(
+        context: Context,
+        prompt: String,
+        attachment: SelectedAttachment?,
+        mode: ChatMediaMode,
+        clearInput: Boolean
+    ) {
+        streamingJob?.cancel()
+        streamingJob = viewModelScope.launch {
+            val geminiKey = apiKeyStore.getGeminiKey().orEmpty()
+            if (geminiKey.isBlank()) {
+                localState.update {
+                    it.copy(errorBanner = "Gemini Image/Video ke liye Voice engine me Google Gemini API key save karo.")
+                }
+                return@launch
+            }
+
+            val sessionId = if (activeSessionIdFlow.value > 0L) {
+                activeSessionIdFlow.value
+            } else {
+                chatRepo.getOrCreateActiveSession().also { activeSessionIdFlow.value = it }
+            }
+            val existing = chatRepo.getMessages(sessionId)
+            val isFirstUserMsg = existing.none { it.role == "user" }
+            val refImage = attachment?.takeIf { it.mimeType.startsWith("image/") && !it.llmAttachment.base64Data.isNullOrBlank() }
+
+            chatRepo.addMessage(
+                sessionId = sessionId,
+                role = "user",
+                content = if (mode == ChatMediaMode.IMAGE) "🎨 $prompt" else "🎬 $prompt",
+                attachmentName = refImage?.name,
+                attachmentMime = refImage?.mimeType,
+                attachmentUri = refImage?.uri
+            )
+            if (isFirstUserMsg) {
+                chatRepo.updateSessionTitleIfFirst(sessionId, prompt)
+            }
+
+            localState.update {
+                it.copy(
+                    input = if (clearInput) "" else it.input,
+                    pendingAttachment = null,
+                    isStreaming = true,
+                    streamingBuffer = "",
+                    streamingModelLabel = if (mode == ChatMediaMode.IMAGE) "Gemini Image" else "Gemini Veo",
+                    streamStatusNote = if (mode == ChatMediaMode.IMAGE) "Gemini image bana rahi hai..." else "Veo video shuru ho raha hai...",
+                    errorBanner = null,
+                    canRetry = false
+                )
+            }
+            prefsRepo.incrementUsage()
+
+            if (mode == ChatMediaMode.IMAGE) {
+                val res = mediaClient.generateImage(
+                    apiKey = geminiKey,
+                    prompt = prompt,
+                    referenceImageBase64 = refImage?.llmAttachment?.base64Data,
+                    referenceImageMime = refImage?.llmAttachment?.mimeType,
+                    onStatus = { status ->
+                        localState.update { it.copy(streamStatusNote = status) }
+                    }
+                )
+                res.fold(
+                    onSuccess = { img ->
+                        val (file, fileName) = MediaStorageHelper.saveGeneratedToCache(
+                            context = context.applicationContext,
+                            bytes = img.bytes,
+                            mimeType = img.mimeType,
+                            isVideo = false
+                        )
+                        val body = img.caption.ifBlank { "Image taiyaar hai! Tap karke fullscreen dekho ya save/share karo." }
+                        chatRepo.addMessage(
+                            sessionId = sessionId,
+                            role = "model",
+                            content = body,
+                            attachmentName = fileName,
+                            attachmentMime = img.mimeType,
+                            attachmentUri = Uri.fromFile(file).toString(),
+                            modelUsed = img.modelUsed
+                        )
+                        localState.update {
+                            it.copy(isStreaming = false, streamingBuffer = "", streamingModelLabel = null, streamStatusNote = null)
+                        }
+                    },
+                    onFailure = { err ->
+                        lastFailedPrompt = prompt
+                        val msg = err.message ?: "Image generate nahi ho paayi."
+                        chatRepo.addMessage(
+                            sessionId = sessionId,
+                            role = "model",
+                            content = msg,
+                            modelUsed = "Gemini Image",
+                            isError = true
+                        )
+                        localState.update {
+                            it.copy(
+                                isStreaming = false,
+                                streamingBuffer = "",
+                                streamingModelLabel = null,
+                                streamStatusNote = null,
+                                errorBanner = msg,
+                                canRetry = true
+                            )
+                        }
+                    }
+                )
+            } else {
+                val res = mediaClient.generateVideo(
+                    apiKey = geminiKey,
+                    prompt = prompt,
+                    referenceImageBase64 = refImage?.llmAttachment?.base64Data,
+                    referenceImageMime = refImage?.llmAttachment?.mimeType,
+                    onStatus = { status ->
+                        localState.update { it.copy(streamStatusNote = status) }
+                    }
+                )
+                res.fold(
+                    onSuccess = { vid ->
+                        val (file, fileName) = MediaStorageHelper.saveGeneratedToCache(
+                            context = context.applicationContext,
+                            bytes = vid.bytes,
+                            mimeType = vid.mimeType,
+                            isVideo = true
+                        )
+                        chatRepo.addMessage(
+                            sessionId = sessionId,
+                            role = "model",
+                            content = "Video taiyaar hai! Play dabao, ya Gallery me save/share karo.",
+                            attachmentName = fileName,
+                            attachmentMime = vid.mimeType,
+                            attachmentUri = Uri.fromFile(file).toString(),
+                            modelUsed = vid.modelUsed
+                        )
+                        localState.update {
+                            it.copy(isStreaming = false, streamingBuffer = "", streamingModelLabel = null, streamStatusNote = null)
+                        }
+                    },
+                    onFailure = { err ->
+                        lastFailedPrompt = prompt
+                        val msg = err.message ?: "Video generate nahi ho paaya."
+                        chatRepo.addMessage(
+                            sessionId = sessionId,
+                            role = "model",
+                            content = msg,
+                            modelUsed = "Gemini Veo",
+                            isError = true
+                        )
+                        localState.update {
+                            it.copy(
+                                isStreaming = false,
+                                streamingBuffer = "",
+                                streamingModelLabel = null,
+                                streamStatusNote = null,
+                                errorBanner = msg,
+                                canRetry = true
+                            )
+                        }
+                    }
+                )
             }
         }
     }
@@ -548,10 +799,15 @@ class ChatViewModel(
     fun stopStreaming() {
         streamingJob?.cancel()
         val partial = localState.value.streamingBuffer.trim()
+        val modelUsed = activeReplyModelLabel
         val sessionId = activeSessionIdFlow.value
-        localState.update { it.copy(isStreaming = false, streamingBuffer = "", streamStatusNote = null) }
+        localState.update {
+            it.copy(isStreaming = false, streamingBuffer = "", streamingModelLabel = null, streamStatusNote = null)
+        }
         if (partial.isNotEmpty() && sessionId > 0L) {
-            viewModelScope.launch { chatRepo.addMessage(sessionId = sessionId, role = "model", content = partial) }
+            viewModelScope.launch {
+                chatRepo.addMessage(sessionId = sessionId, role = "model", content = partial, modelUsed = modelUsed)
+            }
         }
     }
 

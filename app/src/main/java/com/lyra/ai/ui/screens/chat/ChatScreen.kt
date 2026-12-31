@@ -1,10 +1,17 @@
 package com.lyra.ai.ui.screens.chat
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.widget.MediaController
+import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,28 +30,32 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.AttachFile
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MicOff
+import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
-import android.Manifest
-import android.content.pm.PackageManager
-import androidx.core.content.ContextCompat
-import com.lyra.ai.core.voice.LiveVoiceState
-import com.lyra.ai.core.voice.LyraLiveService
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -60,13 +71,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -75,13 +86,22 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import com.lyra.ai.core.data.MediaStorageHelper
 import com.lyra.ai.core.data.db.ChatMessageEntity
+import com.lyra.ai.core.voice.LiveVoiceState
+import com.lyra.ai.core.voice.LyraLiveService
 import com.lyra.ai.ui.components.LyraTopBar
 import com.lyra.ai.ui.components.NeumorphicCard
 import com.lyra.ai.ui.components.RoundIconButton
 import com.lyra.ai.ui.theme.LyraThemeTokens
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -102,6 +122,8 @@ fun ChatScreen(
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     var showHistory by remember { mutableStateOf(false) }
+    var previewImageUri by remember { mutableStateOf<String?>(null) }
+    var previewVideoUri by remember { mutableStateOf<String?>(null) }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -118,11 +140,26 @@ fun ChatScreen(
         LiveVoiceState.SPEAKING
     )
 
+    val photoVideoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.attachUri(context, uri)
+        }
+    }
+
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
             viewModel.attachUri(context, uri)
+        }
+    }
+
+    LaunchedEffect(state.actionToast) {
+        if (state.actionToast != null) {
+            delay(2_500L)
+            viewModel.clearActionToast()
         }
     }
 
@@ -261,6 +298,12 @@ fun ChatScreen(
             onDiscoverTools = viewModel::runTermuxToolDiscovery
         )
 
+        // Chat / Gemini Image / Gemini Video mode selector strip
+        ChatMediaModeStrip(
+            selectedMode = state.mediaMode,
+            onSelectMode = viewModel::setMediaMode
+        )
+
         // Error banner
         if (state.errorBanner != null) {
             Row(
@@ -283,7 +326,7 @@ fun ChatScreen(
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(10.dp))
-                            .clickable(onClick = viewModel::retryLastPrompt)
+                            .clickable { viewModel.retryLastPrompt(context = context) }
                             .padding(horizontal = 12.dp)
                             .testTag("chat_retry_button"),
                         contentAlignment = Alignment.Center
@@ -331,7 +374,7 @@ fun ChatScreen(
                     }
                     Spacer(modifier = Modifier.height(16.dp))
                     Text(
-                        text = "LYRA se kuch bhi poochho — text likho, ya image / PDF / .md file bhejo.",
+                        text = "LYRA se kuch bhi poochho — text, photo/video bhejo, ya Image / Video mode se generate karo.",
                         style = MaterialTheme.typography.bodyLarge,
                         color = palette.textSecondary,
                         textAlign = TextAlign.Center
@@ -345,7 +388,17 @@ fun ChatScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     items(state.messages, key = { it.id }) { message ->
-                        ChatBubble(message = message)
+                        ChatBubble(
+                            message = message,
+                            onOpenImage = { previewImageUri = it },
+                            onOpenVideo = { previewVideoUri = it },
+                            onSaveMedia = { uri, name, mime ->
+                                viewModel.saveMediaToGallery(context, uri, name, mime)
+                            },
+                            onShareMedia = { uri, mime ->
+                                MediaStorageHelper.shareMedia(context, uri, mime)
+                            }
+                        )
                     }
                     if (brainState.liveUserPartial.isNotBlank()) {
                         item(key = "live_user_partial") {
@@ -361,14 +414,18 @@ fun ChatScreen(
                     }
                     if (brainState.liveModelPartial.isNotBlank()) {
                         item(key = "live_model_partial") {
-                            StreamingBubble(text = brainState.liveModelPartial)
+                            StreamingBubble(
+                                text = brainState.liveModelPartial,
+                                modelLabel = liveSnap.activeModelId.takeIf { it.isNotBlank() }?.let { "Live · $it" }
+                            )
                         }
                     }
                     if (state.isStreaming) {
                         item(key = "streaming_bubble") {
                             StreamingBubble(
                                 text = state.streamingBuffer,
-                                statusNote = state.streamStatusNote
+                                statusNote = state.streamStatusNote,
+                                modelLabel = state.streamingModelLabel
                             )
                         }
                     }
@@ -402,6 +459,27 @@ fun ChatScreen(
             }
         }
 
+        // Action confirmation toast pill (e.g. saved to gallery)
+        if (state.actionToast != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.success.copy(alpha = 0.2f))
+                    .border(1.dp, palette.success.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = state.actionToast.orEmpty(),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.textPrimary,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
+
         // Pending attachment preview chip
         val att = state.pendingAttachment
         if (att != null) {
@@ -415,24 +493,38 @@ fun ChatScreen(
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (att.mimeType.startsWith("image/")) {
-                    AsyncImage(
-                        model = att.uri,
-                        contentDescription = att.name,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(palette.iconTile),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(Icons.Outlined.Description, contentDescription = null, tint = palette.accentEnd)
+                when {
+                    att.mimeType.startsWith("image/") -> {
+                        AsyncImage(
+                            model = att.uri,
+                            contentDescription = att.name,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                        )
+                    }
+                    att.mimeType.startsWith("video/") -> {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.accentPurple.copy(alpha = 0.25f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Rounded.Videocam, contentDescription = null, tint = palette.accentEnd)
+                        }
+                    }
+                    else -> {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.iconTile),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Outlined.Description, contentDescription = null, tint = palette.accentEnd)
+                        }
                     }
                 }
                 Spacer(modifier = Modifier.width(10.dp))
@@ -456,24 +548,55 @@ fun ChatScreen(
                 .background(palette.cardSurface)
                 .border(
                     1.dp,
-                    palette.cardHighlight.copy(alpha = if (palette.isDark) 0.35f else 0.9f),
+                    when (state.mediaMode) {
+                        ChatMediaMode.IMAGE -> palette.accentPurple.copy(alpha = 0.65f)
+                        ChatMediaMode.VIDEO -> palette.cyanGlow.copy(alpha = 0.65f)
+                        ChatMediaMode.CHAT -> palette.cardHighlight.copy(alpha = if (palette.isDark) 0.35f else 0.9f)
+                    },
                     RoundedCornerShape(26.dp)
                 )
-                .padding(horizontal = 6.dp, vertical = 4.dp),
+                .padding(horizontal = 4.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(
                 onClick = {
-                    filePicker.launch(arrayOf("image/*", "application/pdf", "text/markdown", "text/plain"))
+                    val mediaType = if (state.mediaMode == ChatMediaMode.CHAT) {
+                        ActivityResultContracts.PickVisualMedia.ImageAndVideo
+                    } else {
+                        ActivityResultContracts.PickVisualMedia.ImageOnly
+                    }
+                    photoVideoPicker.launch(PickVisualMediaRequest(mediaType))
                 },
-                modifier = Modifier.testTag("chat_attach_button")
+                modifier = Modifier.testTag("chat_photo_video_picker")
             ) {
                 Icon(
-                    imageVector = Icons.Outlined.AttachFile,
-                    contentDescription = "Attach image, PDF or md file",
-                    tint = palette.textSecondary,
-                    modifier = Modifier.size(22.dp)
+                    imageVector = Icons.Outlined.PhotoLibrary,
+                    contentDescription = if (state.mediaMode == ChatMediaMode.CHAT) {
+                        "Pick photo or video"
+                    } else {
+                        "Pick reference image"
+                    },
+                    tint = if (state.mediaMode == ChatMediaMode.CHAT) palette.textSecondary else palette.accentEnd,
+                    modifier = Modifier.size(21.dp)
                 )
+            }
+
+            if (state.mediaMode == ChatMediaMode.CHAT) {
+                IconButton(
+                    onClick = {
+                        filePicker.launch(
+                            arrayOf("image/*", "video/*", "application/pdf", "text/markdown", "text/plain")
+                        )
+                    },
+                    modifier = Modifier.testTag("chat_attach_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.AttachFile,
+                        contentDescription = "Attach file",
+                        tint = palette.textSecondary,
+                        modifier = Modifier.size(21.dp)
+                    )
+                }
             }
 
             Box(
@@ -483,9 +606,15 @@ fun ChatScreen(
             ) {
                 if (state.input.isEmpty()) {
                     Text(
-                        text = "LYRA se kuch bhi poochho...",
+                        text = when (state.mediaMode) {
+                            ChatMediaMode.CHAT -> "LYRA se kuch bhi poochho..."
+                            ChatMediaMode.IMAGE -> "Image prompt likho (photo = edit)..."
+                            ChatMediaMode.VIDEO -> "Video prompt likho (photo = img-to-vid)..."
+                        },
                         color = palette.textSecondary,
-                        style = MaterialTheme.typography.bodyLarge
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 BasicTextField(
@@ -544,7 +673,7 @@ fun ChatScreen(
                     )
                     .clickable(enabled = canSend) {
                         if (state.isStreaming) viewModel.stopStreaming()
-                        else viewModel.sendPrompt()
+                        else viewModel.sendPrompt(context = context)
                     }
                     .testTag("chat_send_button"),
                 contentAlignment = Alignment.Center
@@ -634,12 +763,161 @@ fun ChatScreen(
             }
         )
     }
+    if (previewImageUri != null) {
+        MediaImagePreviewDialog(
+            uriString = previewImageUri.orEmpty(),
+            onDismiss = { previewImageUri = null }
+        )
+    }
+
+    if (previewVideoUri != null) {
+        MediaVideoPreviewDialog(
+            uriString = previewVideoUri.orEmpty(),
+            onDismiss = { previewVideoUri = null }
+        )
+    }
 }
 
 @Composable
-private fun ChatBubble(message: ChatMessageEntity) {
+private fun ChatMediaModeStrip(
+    selectedMode: ChatMediaMode,
+    onSelectMode: (ChatMediaMode) -> Unit
+) {
+    val palette = LyraThemeTokens.palette
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        ChatModeChip(
+            label = "Chat",
+            icon = Icons.Outlined.ChatBubbleOutline,
+            selected = selectedMode == ChatMediaMode.CHAT,
+            tag = "chat_mode_chat",
+            onClick = { onSelectMode(ChatMediaMode.CHAT) }
+        )
+        ChatModeChip(
+            label = "Image",
+            icon = Icons.Outlined.Image,
+            selected = selectedMode == ChatMediaMode.IMAGE,
+            tag = "chat_mode_image",
+            onClick = { onSelectMode(ChatMediaMode.IMAGE) }
+        )
+        ChatModeChip(
+            label = "Video",
+            icon = Icons.Outlined.Movie,
+            selected = selectedMode == ChatMediaMode.VIDEO,
+            tag = "chat_mode_video",
+            onClick = { onSelectMode(ChatMediaMode.VIDEO) }
+        )
+        if (selectedMode != ChatMediaMode.CHAT) {
+            Text(
+                text = if (selectedMode == ChatMediaMode.IMAGE) "Gemini Image" else "Gemini Veo",
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.cyanGlow,
+                modifier = Modifier.padding(start = 4.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChatModeChip(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    tag: String,
+    onClick: () -> Unit
+) {
+    val palette = LyraThemeTokens.palette
+    Row(
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(50))
+            .background(
+                if (selected) {
+                    Brush.horizontalGradient(listOf(palette.accentStart, palette.accentPurple, palette.accentEnd))
+                } else {
+                    Brush.horizontalGradient(listOf(palette.cardSurface, palette.cardSurface))
+                }
+            )
+            .border(
+                width = 1.dp,
+                color = if (selected) Color.White.copy(alpha = 0.28f) else palette.outline.copy(alpha = 0.38f),
+                shape = RoundedCornerShape(50)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp)
+            .testTag(tag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (selected) Color.White else palette.textSecondary,
+            modifier = Modifier.size(16.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = if (selected) Color.White else palette.textSecondary
+        )
+    }
+}
+
+@Composable
+private fun ModelBadgePill(modelLabel: String, modifier: Modifier = Modifier) {
+    val palette = LyraThemeTokens.palette
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(palette.accentStart.copy(alpha = if (palette.isDark) 0.20f else 0.14f))
+            .border(
+                width = 0.8.dp,
+                color = palette.accentEnd.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(50)
+            )
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+            .testTag("chat_model_badge"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.AutoAwesome,
+            contentDescription = null,
+            tint = palette.accentEnd,
+            modifier = Modifier.size(11.dp)
+        )
+        Text(
+            text = modelLabel,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.accentEnd,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun ChatBubble(
+    message: ChatMessageEntity,
+    onOpenImage: (String) -> Unit = {},
+    onOpenVideo: (String) -> Unit = {},
+    onSaveMedia: (uri: String, name: String, mime: String) -> Unit = { _, _, _ -> },
+    onShareMedia: (uri: String, mime: String) -> Unit = { _, _ -> }
+) {
     val palette = LyraThemeTokens.palette
     val isUser = message.role == "user"
+    val mime = message.attachmentMime.orEmpty()
+    val uriStr = message.attachmentUri
+    val isImage = uriStr != null && mime.startsWith("image/")
+    val isVideo = uriStr != null && mime.startsWith("video/")
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -647,7 +925,7 @@ private fun ChatBubble(message: ChatMessageEntity) {
     ) {
         Column(
             modifier = Modifier
-                .widthIn(max = 310.dp)
+                .widthIn(max = 316.dp)
                 .clip(
                     RoundedCornerShape(
                         topStart = 20.dp,
@@ -681,15 +959,58 @@ private fun ChatBubble(message: ChatMessageEntity) {
                 )
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
-            if (message.attachmentName != null) {
+            if (!isUser && !message.modelUsed.isNullOrBlank()) {
+                ModelBadgePill(
+                    modelLabel = message.modelUsed,
+                    modifier = Modifier.padding(bottom = 6.dp)
+                )
+            }
+
+            if (isImage && !isUser && uriStr != null) {
+                AsyncImage(
+                    model = uriStr,
+                    contentDescription = message.attachmentName ?: "Generated image",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 140.dp, max = 260.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { onOpenImage(uriStr) }
+                        .testTag("chat_generated_image")
+                )
+                MediaActionRow(
+                    onSave = {
+                        onSaveMedia(uriStr, message.attachmentName ?: "lyra_image.png", mime.ifBlank { "image/png" })
+                    },
+                    onShare = { onShareMedia(uriStr, mime.ifBlank { "image/png" }) }
+                )
+            } else if (isVideo && uriStr != null) {
+                VideoPreviewCard(
+                    title = message.attachmentName ?: if (isUser) "Attached video" else "Generated video",
+                    isUser = isUser,
+                    onClick = { onOpenVideo(uriStr) }
+                )
+                if (!isUser) {
+                    MediaActionRow(
+                        onSave = {
+                            onSaveMedia(uriStr, message.attachmentName ?: "lyra_video.mp4", mime.ifBlank { "video/mp4" })
+                        },
+                        onShare = { onShareMedia(uriStr, mime.ifBlank { "video/mp4" }) }
+                    )
+                }
+            } else if (message.attachmentName != null) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(bottom = if (message.content.isNotBlank()) 6.dp else 0.dp)
+                    modifier = Modifier
+                        .padding(bottom = if (message.content.isNotBlank()) 6.dp else 0.dp)
+                        .let { mod ->
+                            if (isImage && uriStr != null) mod.clickable { onOpenImage(uriStr) } else mod
+                        }
                 ) {
-                    if (message.attachmentUri != null && message.attachmentMime?.startsWith("image/") == true) {
+                    if (isImage && uriStr != null) {
                         AsyncImage(
-                            model = message.attachmentUri,
+                            model = uriStr,
                             contentDescription = message.attachmentName,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
@@ -713,7 +1034,11 @@ private fun ChatBubble(message: ChatMessageEntity) {
                     )
                 }
             }
+
             if (message.content.isNotBlank()) {
+                if ((isImage && !isUser) || isVideo) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
                 Text(
                     text = message.content,
                     color = if (isUser) Color.White else palette.textPrimary,
@@ -725,18 +1050,138 @@ private fun ChatBubble(message: ChatMessageEntity) {
 }
 
 @Composable
+private fun VideoPreviewCard(
+    title: String,
+    isUser: Boolean,
+    onClick: () -> Unit
+) {
+    val palette = LyraThemeTokens.palette
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(148.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(
+                Brush.linearGradient(
+                    if (isUser) listOf(Color.Black.copy(alpha = 0.35f), Color.Black.copy(alpha = 0.55f))
+                    else listOf(palette.accentStart.copy(alpha = 0.25f), palette.accentPurple.copy(alpha = 0.35f), palette.cardSurface)
+                )
+            )
+            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .testTag("chat_video_card"),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .clip(CircleShape)
+                .background(Color.Black.copy(alpha = 0.52f))
+                .border(1.5.dp, Color.White.copy(alpha = 0.85f), CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.PlayArrow,
+                contentDescription = "Play video",
+                tint = Color.White,
+                modifier = Modifier.size(32.dp)
+            )
+        }
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.45f))
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Videocam,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(14.dp)
+            )
+            Text(
+                text = title,
+                color = Color.White,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun MediaActionRow(
+    onSave: () -> Unit,
+    onShare: () -> Unit
+) {
+    val palette = LyraThemeTokens.palette
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(50))
+                .background(palette.cardSurface.copy(alpha = 0.85f))
+                .border(1.dp, palette.outline.copy(alpha = 0.35f), RoundedCornerShape(50))
+                .clickable(onClick = onSave)
+                .padding(horizontal = 12.dp, vertical = 7.dp)
+                .testTag("media_save_button"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Download,
+                contentDescription = "Save to gallery",
+                tint = palette.accentEnd,
+                modifier = Modifier.size(15.dp)
+            )
+            Text("Save", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+        }
+        Row(
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(50))
+                .background(palette.cardSurface.copy(alpha = 0.85f))
+                .border(1.dp, palette.outline.copy(alpha = 0.35f), RoundedCornerShape(50))
+                .clickable(onClick = onShare)
+                .padding(horizontal = 12.dp, vertical = 7.dp)
+                .testTag("media_share_button"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Share,
+                contentDescription = "Share media",
+                tint = palette.cyanGlow,
+                modifier = Modifier.size(15.dp)
+            )
+            Text("Share", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+        }
+    }
+}
+
+@Composable
 private fun StreamingBubble(
     text: String,
-    statusNote: String? = null
+    statusNote: String? = null,
+    modelLabel: String? = null
 ) {
     val palette = LyraThemeTokens.palette
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.Start
     ) {
-        Box(
+        Column(
             modifier = Modifier
-                .widthIn(max = 310.dp)
+                .widthIn(max = 316.dp)
                 .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomEnd = 20.dp, bottomStart = 6.dp))
                 .background(palette.bubbleAssistant)
                 .border(
@@ -746,11 +1191,118 @@ private fun StreamingBubble(
                 )
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
+            if (!modelLabel.isNullOrBlank()) {
+                ModelBadgePill(
+                    modelLabel = modelLabel,
+                    modifier = Modifier.padding(bottom = 6.dp)
+                )
+            }
             Text(
                 text = text.ifEmpty { statusNote ?: "Soch rahi hoon..." },
                 color = if (text.isEmpty() && statusNote != null) palette.cyanGlow else palette.textPrimary,
                 style = MaterialTheme.typography.bodyLarge
             )
+        }
+    }
+}
+
+@Composable
+private fun MediaImagePreviewDialog(
+    uriString: String,
+    onDismiss: () -> Unit
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.94f))
+                .clickable(onClick = onDismiss)
+        ) {
+            AsyncImage(
+                model = uriString,
+                contentDescription = "Fullscreen image preview",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(16.dp)
+            )
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(16.dp)
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.6f))
+            ) {
+                Icon(Icons.Outlined.Close, contentDescription = "Close preview", tint = Color.White)
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaVideoPreviewDialog(
+    uriString: String,
+    onDismiss: () -> Unit
+) {
+    var playbackError by remember { mutableStateOf<String?>(null) }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.96f))
+        ) {
+            if (playbackError == null) {
+                AndroidView(
+                    factory = { ctx ->
+                        VideoView(ctx).apply {
+                            val controller = MediaController(ctx)
+                            controller.setAnchorView(this)
+                            setMediaController(controller)
+                            setOnPreparedListener { mp ->
+                                mp.isLooping = true
+                                start()
+                            }
+                            setOnErrorListener { _, _, _ ->
+                                playbackError = "Video play nahi ho paaya. Gallery me Save karke play karo."
+                                true
+                            }
+                            setVideoURI(Uri.parse(uriString))
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 520.dp)
+                        .align(Alignment.Center)
+                )
+            } else {
+                Text(
+                    text = playbackError.orEmpty(),
+                    color = Color.White,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(24.dp)
+                )
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(16.dp)
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.6f))
+            ) {
+                Icon(Icons.Outlined.Close, contentDescription = "Close video", tint = Color.White)
+            }
         }
     }
 }
