@@ -11,7 +11,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,7 +29,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -44,11 +42,9 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MicOff
-import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Add
@@ -80,7 +76,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -350,12 +345,6 @@ fun ChatScreen(
             }
         }
 
-        // Chat / Gemini Image / Gemini Video mode selector strip
-        ChatMediaModeStrip(
-            selectedMode = state.mediaMode,
-            onSelectMode = viewModel::setMediaMode
-        )
-
         // Error banner
         if (state.errorBanner != null) {
             Row(
@@ -426,7 +415,7 @@ fun ChatScreen(
                     }
                     Spacer(modifier = Modifier.height(16.dp))
                     Text(
-                        text = "LYRA se kuch bhi poochho — text, photo/video bhejo, ya Image / Video mode se generate karo.",
+                        text = "LYRA se seedha chat me kuch bhi poochho — 'photo banao' ya 'video banao' likho, AI khud handle karegi.",
                         style = MaterialTheme.typography.bodyLarge,
                         color = palette.textSecondary,
                         textAlign = TextAlign.Center
@@ -603,10 +592,10 @@ fun ChatScreen(
                 .background(palette.cardSurface)
                 .border(
                     1.dp,
-                    when (state.mediaMode) {
-                        ChatMediaMode.IMAGE -> palette.accentPurple.copy(alpha = 0.65f)
-                        ChatMediaMode.VIDEO -> palette.cyanGlow.copy(alpha = 0.65f)
-                        ChatMediaMode.CHAT -> palette.cardHighlight.copy(alpha = if (palette.isDark) 0.35f else 0.9f)
+                    when (state.activeMediaTask) {
+                        com.lyra.ai.core.llm.MediaIntent.IMAGE -> palette.accentPurple.copy(alpha = 0.65f)
+                        com.lyra.ai.core.llm.MediaIntent.VIDEO -> palette.cyanGlow.copy(alpha = 0.65f)
+                        com.lyra.ai.core.llm.MediaIntent.NONE -> palette.cardHighlight.copy(alpha = if (palette.isDark) 0.35f else 0.9f)
                     },
                     RoundedCornerShape(26.dp)
                 )
@@ -615,43 +604,34 @@ fun ChatScreen(
         ) {
             IconButton(
                 onClick = {
-                    val mediaType = if (state.mediaMode == ChatMediaMode.CHAT) {
-                        ActivityResultContracts.PickVisualMedia.ImageAndVideo
-                    } else {
-                        ActivityResultContracts.PickVisualMedia.ImageOnly
-                    }
-                    photoVideoPicker.launch(PickVisualMediaRequest(mediaType))
+                    photoVideoPicker.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                    )
                 },
                 modifier = Modifier.testTag("chat_photo_video_picker")
             ) {
                 Icon(
                     imageVector = Icons.Outlined.PhotoLibrary,
-                    contentDescription = if (state.mediaMode == ChatMediaMode.CHAT) {
-                        "Pick photo or video"
-                    } else {
-                        "Pick reference image"
-                    },
-                    tint = if (state.mediaMode == ChatMediaMode.CHAT) palette.textSecondary else palette.accentEnd,
+                    contentDescription = "Pick photo or video",
+                    tint = palette.textSecondary,
                     modifier = Modifier.size(21.dp)
                 )
             }
 
-            if (state.mediaMode == ChatMediaMode.CHAT) {
-                IconButton(
-                    onClick = {
-                        filePicker.launch(
-                            arrayOf("image/*", "video/*", "application/pdf", "text/markdown", "text/plain")
-                        )
-                    },
-                    modifier = Modifier.testTag("chat_attach_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.AttachFile,
-                        contentDescription = "Attach file",
-                        tint = palette.textSecondary,
-                        modifier = Modifier.size(21.dp)
+            IconButton(
+                onClick = {
+                    filePicker.launch(
+                        arrayOf("image/*", "video/*", "application/pdf", "text/markdown", "text/plain")
                     )
-                }
+                },
+                modifier = Modifier.testTag("chat_attach_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.AttachFile,
+                    contentDescription = "Attach file",
+                    tint = palette.textSecondary,
+                    modifier = Modifier.size(21.dp)
+                )
             }
 
             Box(
@@ -661,11 +641,7 @@ fun ChatScreen(
             ) {
                 if (state.input.isEmpty()) {
                     Text(
-                        text = when (state.mediaMode) {
-                            ChatMediaMode.CHAT -> "LYRA se kuch bhi poochho..."
-                            ChatMediaMode.IMAGE -> "Image prompt likho (photo = edit)..."
-                            ChatMediaMode.VIDEO -> "Video prompt likho (photo = img-to-vid)..."
-                        },
+                        text = "Chat, photo ya video likho...",
                         color = palette.textSecondary,
                         style = MaterialTheme.typography.bodyLarge,
                         maxLines = 1,
@@ -919,98 +895,6 @@ fun ChatScreen(
         MediaVideoPreviewDialog(
             uriString = previewVideoUri.orEmpty(),
             onDismiss = { previewVideoUri = null }
-        )
-    }
-}
-
-@Composable
-private fun ChatMediaModeStrip(
-    selectedMode: ChatMediaMode,
-    onSelectMode: (ChatMediaMode) -> Unit
-) {
-    val palette = LyraThemeTokens.palette
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        ChatModeChip(
-            label = "Chat",
-            icon = Icons.Outlined.ChatBubbleOutline,
-            selected = selectedMode == ChatMediaMode.CHAT,
-            tag = "chat_mode_chat",
-            onClick = { onSelectMode(ChatMediaMode.CHAT) }
-        )
-        ChatModeChip(
-            label = "Image",
-            icon = Icons.Outlined.Image,
-            selected = selectedMode == ChatMediaMode.IMAGE,
-            tag = "chat_mode_image",
-            onClick = { onSelectMode(ChatMediaMode.IMAGE) }
-        )
-        ChatModeChip(
-            label = "Video",
-            icon = Icons.Outlined.Movie,
-            selected = selectedMode == ChatMediaMode.VIDEO,
-            tag = "chat_mode_video",
-            onClick = { onSelectMode(ChatMediaMode.VIDEO) }
-        )
-        if (selectedMode != ChatMediaMode.CHAT) {
-            Text(
-                text = if (selectedMode == ChatMediaMode.IMAGE) "Gemini Image" else "Gemini Veo",
-                style = MaterialTheme.typography.labelSmall,
-                color = palette.cyanGlow,
-                modifier = Modifier.padding(start = 4.dp)
-            )
-        }
-    }
-}
-
-@Composable
-private fun ChatModeChip(
-    label: String,
-    icon: ImageVector,
-    selected: Boolean,
-    tag: String,
-    onClick: () -> Unit
-) {
-    val palette = LyraThemeTokens.palette
-    Row(
-        modifier = Modifier
-            .minimumInteractiveComponentSize()
-            .clip(RoundedCornerShape(50))
-            .background(
-                if (selected) {
-                    Brush.horizontalGradient(listOf(palette.accentStart, palette.accentPurple, palette.accentEnd))
-                } else {
-                    Brush.horizontalGradient(listOf(palette.cardSurface, palette.cardSurface))
-                }
-            )
-            .border(
-                width = 1.dp,
-                color = if (selected) Color.White.copy(alpha = 0.28f) else palette.outline.copy(alpha = 0.38f),
-                shape = RoundedCornerShape(50)
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 7.dp)
-            .testTag(tag),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (selected) Color.White else palette.textSecondary,
-            modifier = Modifier.size(16.dp)
-        )
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-            color = if (selected) Color.White else palette.textSecondary
         )
     }
 }

@@ -256,4 +256,150 @@ class GeminiMediaAndModelTrackingTest {
         val event = StreamEvent.ModelSelected("Live · gemini-live-2.5")
         assertEquals("Live · gemini-live-2.5", event.modelId)
     }
+
+    @Test
+    fun chatMediaIntentDetector_routesNaturalHinglishAndEnglishRequestsAndSkipsAppsOrQuestions() {
+        val detector = com.lyra.ai.core.llm.ChatMediaIntentDetector
+        val image = com.lyra.ai.core.llm.MediaIntent.IMAGE
+        val video = com.lyra.ai.core.llm.MediaIntent.VIDEO
+        val none = com.lyra.ai.core.llm.MediaIntent.NONE
+
+        assertEquals(image, detector.detect("ek photo banao app ka logo ki"))
+        assertEquals(image, detector.detect("photo banao logo lyra ai app ka"))
+        assertEquals(image, detector.detect("create a futuristic city image"))
+        assertEquals(image, detector.detect("draw a cute cat"))
+        assertEquals(image, detector.detect("is photo ko anime style me badlo", hasImageAttachment = true))
+
+        assertEquals(video, detector.detect("video banao"))
+        assertEquals(video, detector.detect("ek rocket launch ka video banao"))
+        assertEquals(video, detector.detect("animate this photo", hasImageAttachment = true))
+
+        // Informational & coding requests must stay in normal chat / dev builder
+        assertEquals(none, detector.detect("image kaise banate hain?"))
+        assertEquals(none, detector.detect("logo generator app banao"))
+        assertEquals(none, detector.detect("photo editor website banao"))
+        assertEquals(none, detector.detect("aaj weather kaisa hai?"))
+    }
+
+    @Test
+    fun taskDispatcher_doesNotHijackImageOrVideoRequestsAsBuildJobs() {
+        assertFalse(com.lyra.ai.core.tools.TaskDispatcher.looksLikeActionRequest("ek photo banao app ka logo ki"))
+        assertFalse(com.lyra.ai.core.tools.TaskDispatcher.looksLikeActionRequest("sunset video banao"))
+        assertTrue(com.lyra.ai.core.tools.TaskDispatcher.looksLikeActionRequest("logo generator app banao"))
+    }
+
+    @Test
+    fun parseMediaModelsPage_checksSupportedMethodsAndSkipsRetiredModels() {
+        val body = """
+            {
+              "models": [
+                {
+                  "name": "models/imagen-3.0-generate-002",
+                  "supportedGenerationMethods": ["predict"]
+                },
+                {
+                  "name": "models/veo-2.0-generate-001",
+                  "supportedGenerationMethods": ["predictLongRunning"]
+                },
+                {
+                  "name": "models/imagen-4.0-generate-001",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/imagen-4.0-fast-generate-001",
+                  "supportedGenerationMethods": ["predict"]
+                },
+                {
+                  "name": "models/gemini-nano-banana-3",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/veo-3.1-generate-001",
+                  "supportedGenerationMethods": ["predictLongRunning"]
+                },
+                {
+                  "name": "models/veo-3.1-bad-method",
+                  "supportedGenerationMethods": ["generateContent"]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val page = GeminiMediaClient.parseMediaModelsPage(body)
+        assertFalse("imagen-3.0-generate-002" in page.imageModels)
+        assertFalse("imagen-4.0-generate-001" in page.imageModels) // lacks predict
+        assertTrue("imagen-4.0-fast-generate-001" in page.imageModels)
+        assertTrue("gemini-nano-banana-3" in page.imageModels)
+
+        assertFalse("veo-2.0-generate-001" in page.videoModels)
+        assertFalse("veo-3.1-bad-method" in page.videoModels) // lacks predictLongRunning
+        assertTrue("veo-3.1-generate-001" in page.videoModels)
+    }
+
+    @Test
+    fun summarizeMediaErrors_surfacesQuotaAndBillingBefore404() {
+        val summary = GeminiMediaClient.summarizeMediaErrors(
+            kind = "Image",
+            errors = listOf(
+                "gemini-2.5-flash-image" to "Rate limit / quota hit (429). Billing ya quota check karo.",
+                "imagen-4.0-generate-001" to "models/imagen-4.0-generate-001 is not found (404)"
+            )
+        )
+        assertTrue(summary.contains("gemini-2.5-flash-image"))
+        assertTrue(summary.contains("429"))
+        assertFalse(summary.contains("imagen-4.0-generate-001"))
+    }
+
+    @Test
+    fun mediaGenerationRouter_prefersLocalImageProviderWhenRegistered() = kotlinx.coroutines.test.runTest {
+        val cloudImage = object : com.lyra.ai.core.llm.ImageGenerationProvider {
+            override val id = "cloud"
+            override val displayLabel = "Cloud"
+            override val isAvailable = true
+            override suspend fun generateImage(
+                apiKey: String,
+                prompt: String,
+                referenceImageBase64: String?,
+                referenceImageMime: String?,
+                onStatus: (String) -> Unit
+            ) = Result.success(
+                com.lyra.ai.core.llm.GeneratedImageResult(byteArrayOf(1), "image/png", "cloud", "cloud-model")
+            )
+        }
+        val localImage = object : com.lyra.ai.core.llm.ImageGenerationProvider {
+            override val id = "local_sd"
+            override val displayLabel = "Local SD"
+            override val isAvailable = true
+            override suspend fun generateImage(
+                apiKey: String,
+                prompt: String,
+                referenceImageBase64: String?,
+                referenceImageMime: String?,
+                onStatus: (String) -> Unit
+            ) = Result.success(
+                com.lyra.ai.core.llm.GeneratedImageResult(byteArrayOf(2), "image/png", "local", "local-sd-model")
+            )
+        }
+        val dummyVideo = object : com.lyra.ai.core.llm.VideoGenerationProvider {
+            override val id = "cloud_vid"
+            override val displayLabel = "Cloud Vid"
+            override val isAvailable = true
+            override suspend fun generateVideo(
+                apiKey: String,
+                prompt: String,
+                referenceImageBase64: String?,
+                referenceImageMime: String?,
+                onStatus: (String) -> Unit
+            ) = Result.failure<com.lyra.ai.core.llm.GeneratedVideoResult>(IllegalStateException("none"))
+        }
+
+        val router = com.lyra.ai.core.llm.MediaGenerationRouter(cloudImage, dummyVideo)
+        assertFalse(router.hasLocalImageProvider())
+        assertEquals("cloud-model", router.generateImage("k", "cat").getOrThrow().modelUsed)
+
+        router.registerLocalImageProvider(localImage)
+        assertTrue(router.hasLocalImageProvider())
+        assertEquals("Local SD", router.activeImageProviderLabel())
+        assertEquals("local-sd-model", router.generateImage("", "cat").getOrThrow().modelUsed)
+    }
 }

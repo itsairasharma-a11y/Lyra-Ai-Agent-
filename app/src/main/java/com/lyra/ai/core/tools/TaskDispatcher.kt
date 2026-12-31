@@ -231,6 +231,11 @@ class TaskDispatcher(
             val lower = text.trim().lowercase()
             if (lower.length < 4) return false
 
+            // Never hijack natural image/video generation prompts (e.g. "ek photo banao app ka logo ki")
+            if (com.lyra.ai.core.llm.ChatMediaIntentDetector.detect(text) != com.lyra.ai.core.llm.MediaIntent.NONE) {
+                return false
+            }
+
             val strongImperatives = listOf(
                 Regex("""\b(set (an? )?(alarm|timer)|alarm laga|timer laga)\b"""),
                 Regex("""\b(call|dial)\s+[a-z0-9+]"""),

@@ -35,13 +35,18 @@ data class GeneratedVideoResult(
  */
 class GeminiMediaClient(
     private val okHttpClient: OkHttpClient = defaultClient()
-) {
-    suspend fun generateImage(
+) : ImageGenerationProvider, VideoGenerationProvider {
+
+    override val id: String = "gemini_cloud_media"
+    override val displayLabel: String = "Gemini Cloud"
+    override val isAvailable: Boolean = true
+
+    override suspend fun generateImage(
         apiKey: String,
         prompt: String,
-        referenceImageBase64: String? = null,
-        referenceImageMime: String? = null,
-        onStatus: (String) -> Unit = {}
+        referenceImageBase64: String?,
+        referenceImageMime: String?,
+        onStatus: (String) -> Unit
     ): Result<GeneratedImageResult> = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         val cleanPrompt = prompt.trim()
@@ -57,7 +62,7 @@ class GeminiMediaClient(
             discovered = discovered.imageModels,
             hasReferenceImage = !referenceImageBase64.isNullOrBlank()
         )
-        var lastError = "Gemini image model available nahi mila."
+        val errors = mutableListOf<Pair<String, String>>()
 
         for ((idx, modelId) in candidates.withIndex()) {
             val isImagen = modelId.lowercase().startsWith("imagen-")
@@ -89,24 +94,25 @@ class GeminiMediaClient(
                 return@withContext Result.success(result)
             }
 
-            val msg = res.exceptionOrNull()?.message.orEmpty()
-            lastError = msg.ifBlank { lastError }
+            val msg = res.exceptionOrNull()?.message.orEmpty().ifBlank { "Unknown error" }
+            errors.add(modelId to msg)
+            VoiceDiagnosticsLog.warn("GeminiMedia", "Image model '$modelId' failed: $msg")
             if (msg.contains("API key galat", ignoreCase = true) ||
                 msg.contains("Internet connection", ignoreCase = true)
             ) {
-                return@withContext Result.failure(IllegalStateException(lastError))
+                return@withContext Result.failure(IllegalStateException(msg))
             }
         }
 
-        Result.failure(IllegalStateException(lastError))
+        Result.failure(IllegalStateException(summarizeMediaErrors("Image", errors)))
     }
 
-    suspend fun generateVideo(
+    override suspend fun generateVideo(
         apiKey: String,
         prompt: String,
-        referenceImageBase64: String? = null,
-        referenceImageMime: String? = null,
-        onStatus: (String) -> Unit = {}
+        referenceImageBase64: String?,
+        referenceImageMime: String?,
+        onStatus: (String) -> Unit
     ): Result<GeneratedVideoResult> = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         val cleanPrompt = prompt.trim()
@@ -119,6 +125,7 @@ class GeminiMediaClient(
 
         val discovered = discoverMediaModels(cleanKey)
         val candidates = buildVideoCandidateModels(discovered.videoModels)
+        val errors = mutableListOf<Pair<String, String>>()
         var lastError = "Veo video model aapki API key par available nahi hai."
 
         for ((idx, modelId) in candidates.withIndex()) {
@@ -136,8 +143,10 @@ class GeminiMediaClient(
                 referenceMime = referenceImageMime
             )
             if (startRes.isFailure) {
-                val msg = startRes.exceptionOrNull()?.message.orEmpty()
-                lastError = msg.ifBlank { lastError }
+                val msg = startRes.exceptionOrNull()?.message.orEmpty().ifBlank { lastError }
+                lastError = msg
+                errors.add(modelId to msg)
+                VoiceDiagnosticsLog.warn("GeminiMedia", "Video model '$modelId' failed: $msg")
                 if (msg.contains("API key galat", ignoreCase = true) ||
                     msg.contains("Internet connection", ignoreCase = true)
                 ) {
@@ -218,7 +227,7 @@ class GeminiMediaClient(
             )
         }
 
-        Result.failure(IllegalStateException(lastError))
+        Result.failure(IllegalStateException(summarizeMediaErrors("Video", errors)))
     }
 
     private fun callGeminiImageGenerate(
@@ -384,23 +393,10 @@ class GeminiMediaClient(
                     .build()
                 okHttpClient.newCall(req).execute().use { resp ->
                     if (resp.code !in 200..299) return@repeat
-                    val root = JSONObject(resp.body?.string().orEmpty())
-                    val arr = root.optJSONArray("models") ?: JSONArray()
-                    for (i in 0 until arr.length()) {
-                        val m = arr.optJSONObject(i) ?: continue
-                        val id = m.optString("name", "").removePrefix("models/").trim()
-                        val lower = id.lowercase()
-                        if (id.isBlank() || lower.contains("tts") || lower.contains("embedding") || lower.contains("live")) {
-                            continue
-                        }
-                        if ((lower.contains("image") || lower.startsWith("imagen-")) && !lower.contains("vision")) {
-                            imageIds.add(id)
-                        }
-                        if (lower.startsWith("veo-") || (lower.contains("video") && lower.contains("generate"))) {
-                            videoIds.add(id)
-                        }
-                    }
-                    pageToken = root.optString("nextPageToken", "").trim().takeIf { it.isNotEmpty() }
+                    val page = parseMediaModelsPage(resp.body?.string().orEmpty())
+                    imageIds.addAll(page.imageModels)
+                    videoIds.addAll(page.videoModels)
+                    pageToken = page.nextPageToken
                     if (pageToken == null) return@repeat
                 }
             }
@@ -456,22 +452,120 @@ class GeminiMediaClient(
             data class Failed(val message: String) : VideoPollOutcome
         }
 
+        internal data class ParsedMediaModelsPage(
+            val imageModels: List<String>,
+            val videoModels: List<String>,
+            val nextPageToken: String?
+        )
+
+        fun clearDiscoveryCache() {
+            cachedDiscovery = null
+        }
+
+        val RETIRED_MEDIA_MODELS: Set<String> = setOf(
+            "imagen-3.0-generate-002",
+            "imagen-3.0-generate-001",
+            "veo-2.0-generate-001",
+            "gemini-2.0-flash-exp-image-generation"
+        )
+
         val FALLBACK_IMAGE_MODELS: List<String> = listOf(
             "gemini-3.1-flash-image-preview",
             "gemini-2.5-flash-image",
             "gemini-2.5-flash-image-preview",
-            "gemini-2.0-flash-exp-image-generation",
             "imagen-4.0-generate-001",
-            "imagen-3.0-generate-002"
+            "imagen-4.0-fast-generate-001"
         )
 
         val FALLBACK_VIDEO_MODELS: List<String> = listOf(
             "veo-3.1-generate-001",
-            "veo-3.1-fast-generate-preview",
+            "veo-3.1-fast-generate-001",
             "veo-3.0-generate-001",
-            "veo-3.0-fast-generate-001",
-            "veo-2.0-generate-001"
+            "veo-3.0-fast-generate-001"
         )
+
+        /**
+         * Strictly checks `supportedGenerationMethods` so we never send `:predict` to a
+         * `generateContent`-only model or `:predictLongRunning` to an unsupported model.
+         */
+        internal fun parseMediaModelsPage(body: String): ParsedMediaModelsPage {
+            val root = runCatching { JSONObject(body) }.getOrNull()
+                ?: return ParsedMediaModelsPage(emptyList(), emptyList(), null)
+            val arr = root.optJSONArray("models") ?: JSONArray()
+            val imageIds = mutableListOf<String>()
+            val videoIds = mutableListOf<String>()
+
+            for (i in 0 until arr.length()) {
+                val m = arr.optJSONObject(i) ?: continue
+                val id = m.optString("name", "").removePrefix("models/").trim()
+                val lower = id.lowercase()
+                if (id.isBlank() ||
+                    lower in RETIRED_MEDIA_MODELS ||
+                    lower.contains("tts") ||
+                    lower.contains("embedding") ||
+                    lower.contains("live")
+                ) {
+                    continue
+                }
+
+                val methodsArr = m.optJSONArray("supportedGenerationMethods") ?: JSONArray()
+                val methods = buildSet {
+                    for (j in 0 until methodsArr.length()) {
+                        add(methodsArr.optString(j).lowercase())
+                    }
+                }
+                val supportsGenerate = "generatecontent" in methods
+                val supportsPredict = "predict" in methods
+                val supportsLongRunning = "predictlongrunning" in methods
+
+                val isNativeImage = (lower.contains("image") || lower.contains("nano-banana")) &&
+                    !lower.contains("vision") &&
+                    !lower.startsWith("imagen-")
+                val isImagen = lower.startsWith("imagen-")
+                val isVeo = lower.startsWith("veo-") ||
+                    (lower.contains("video") && lower.contains("generate")) ||
+                    (lower.contains("omni") && lower.contains("video"))
+
+                if ((isNativeImage && supportsGenerate) || (isImagen && supportsPredict)) {
+                    imageIds.add(id)
+                }
+                if (isVeo && supportsLongRunning) {
+                    videoIds.add(id)
+                }
+            }
+            val nextToken = root.optString("nextPageToken", "").trim().takeIf { it.isNotEmpty() }
+            return ParsedMediaModelsPage(
+                imageModels = imageIds.distinctBy { it.lowercase() },
+                videoModels = videoIds.distinctBy { it.lowercase() },
+                nextPageToken = nextToken
+            )
+        }
+
+        internal fun summarizeMediaErrors(kind: String, errors: List<Pair<String, String>>): String {
+            if (errors.isEmpty()) {
+                return "$kind model aapki API key par available nahi hai. Billing check karo ya baad me Local model connect karo."
+            }
+            // Prioritize quota/billing/permission errors ahead of 404 model-not-found fallbacks
+            val prioritized = errors.sortedBy { (_, msg) ->
+                val l = msg.lowercase()
+                when {
+                    l.contains("429") || l.contains("quota") || l.contains("rate limit") || l.contains("billing") -> 0
+                    l.contains("403") || l.contains("permission") || l.contains("api key") -> 1
+                    l.contains("404") || l.contains("not found") -> 3
+                    else -> 2
+                }
+            }
+            val allNotFound = prioritized.all { (_, msg) ->
+                val l = msg.lowercase()
+                l.contains("404") || l.contains("not found")
+            }
+            val topMsg = prioritized.first().let { (model, msg) -> "$model: ${msg.take(140)}" }
+            return if (allNotFound) {
+                "$kind ke liye koi active cloud model is API key par nahi mila (${errors.size} tried — $topMsg). Paid Gemini billing check karo ya baad me Local $kind model use karo."
+            } else {
+                "$kind generate nahi ho paya — $topMsg"
+            }
+        }
 
         internal fun buildImageCandidateModels(
             discovered: List<String>,
@@ -479,7 +573,7 @@ class GeminiMediaClient(
         ): List<String> {
             val combined = (discovered.sortedBy { imagePriority(it) } + FALLBACK_IMAGE_MODELS)
                 .map { it.trim().removePrefix("models/") }
-                .filter { it.isNotBlank() }
+                .filter { it.isNotBlank() && it.lowercase() !in RETIRED_MEDIA_MODELS }
                 .distinctBy { it.lowercase() }
             return if (hasReferenceImage) {
                 // Prioritize multimodal Gemini image models for photo editing
@@ -492,18 +586,18 @@ class GeminiMediaClient(
         internal fun buildVideoCandidateModels(discovered: List<String>): List<String> =
             (discovered.sortedBy { videoPriority(it) } + FALLBACK_VIDEO_MODELS)
                 .map { it.trim().removePrefix("models/") }
-                .filter { it.isNotBlank() }
+                .filter { it.isNotBlank() && it.lowercase() !in RETIRED_MEDIA_MODELS }
                 .distinctBy { it.lowercase() }
 
         private fun imagePriority(id: String): Int {
             val l = id.lowercase()
             return when {
-                l.contains("3.1") && l.contains("image") -> 0
-                l.contains("2.5") && l.contains("flash-image") && !l.contains("preview") -> 1
-                l.contains("2.5") && l.contains("image") -> 2
-                l.startsWith("gemini-") && l.contains("image") -> 3
-                l.startsWith("imagen-4") -> 4
-                l.startsWith("imagen-3") -> 5
+                l.contains("nano-banana") -> 0
+                l.contains("3.1") && l.contains("image") -> 1
+                l.contains("2.5") && l.contains("flash-image") && !l.contains("preview") -> 2
+                l.contains("2.5") && l.contains("image") -> 3
+                l.startsWith("gemini-") && l.contains("image") -> 4
+                l.startsWith("imagen-4") -> 5
                 else -> 6
             }
         }
@@ -511,11 +605,11 @@ class GeminiMediaClient(
         private fun videoPriority(id: String): Int {
             val l = id.lowercase()
             return when {
-                l.startsWith("veo-3.1") && !l.contains("preview") -> 0
+                l.startsWith("veo-3.1") && !l.contains("preview") && !l.contains("fast") -> 0
                 l.startsWith("veo-3.1") -> 1
                 l.startsWith("veo-3.0") -> 2
                 l.startsWith("veo-3") -> 3
-                l.startsWith("veo-2") -> 4
+                l.contains("omni") && l.contains("video") -> 4
                 else -> 5
             }
         }

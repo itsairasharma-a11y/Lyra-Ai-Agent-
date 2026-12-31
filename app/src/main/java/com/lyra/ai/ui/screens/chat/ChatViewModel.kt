@@ -21,10 +21,13 @@ import com.lyra.ai.core.data.SelectedAttachment
 import com.lyra.ai.core.data.UnifiedMemoryEngine
 import com.lyra.ai.core.data.db.ChatMessageEntity
 import com.lyra.ai.core.data.db.ChatSessionEntity
+import com.lyra.ai.core.llm.ChatMediaIntentDetector
 import com.lyra.ai.core.llm.GeminiMediaClient
 import com.lyra.ai.core.llm.LlmMessage
 import com.lyra.ai.core.llm.LlmProviderType
 import com.lyra.ai.core.llm.LlmRouter
+import com.lyra.ai.core.llm.MediaGenerationRouter
+import com.lyra.ai.core.llm.MediaIntent
 import com.lyra.ai.core.llm.StreamEvent
 import com.lyra.ai.core.security.ApiKeyStore
 import com.lyra.ai.core.shizuku.ShizukuBridge
@@ -48,19 +51,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 
-enum class ChatMediaMode(val label: String) {
-    CHAT("Chat"),
-    IMAGE("Image"),
-    VIDEO("Video")
-}
-
 data class ChatUiState(
     val activeSessionId: Long = -1L,
     val sessions: List<ChatSessionEntity> = emptyList(),
     val messages: List<ChatMessageEntity> = emptyList(),
     val input: String = "",
     val pendingAttachment: SelectedAttachment? = null,
-    val mediaMode: ChatMediaMode = ChatMediaMode.CHAT,
+    val activeMediaTask: MediaIntent = MediaIntent.NONE,
     val isStreaming: Boolean = false,
     val streamingBuffer: String = "",
     val streamingModelLabel: String? = null,
@@ -105,10 +102,15 @@ class ChatViewModel(
 
     private val activeSessionIdFlow = MutableStateFlow(-1L)
     private val localState = MutableStateFlow(ChatUiState())
-    private val mediaClient = GeminiMediaClient()
+    private val geminiMediaClient = GeminiMediaClient()
+    val mediaRouter = MediaGenerationRouter(
+        cloudImageProvider = geminiMediaClient,
+        cloudVideoProvider = geminiMediaClient
+    )
     private var streamingJob: Job? = null
     private var latestAttachmentInSession: SelectedAttachment? = null
     private var lastFailedPrompt: String? = null
+    private var lastFailedAttachment: SelectedAttachment? = null
     private var activeReplyModelLabel: String? = null
 
     private val messagesFlow = activeSessionIdFlow.flatMapLatest { sessionId ->
@@ -130,13 +132,11 @@ class ChatViewModel(
             messages = messages,
             hasKey = hasKey,
             statusText = when {
-                local.isStreaming && local.mediaMode == ChatMediaMode.IMAGE -> "Gemini Image ban rahi hai..."
-                local.isStreaming && local.mediaMode == ChatMediaMode.VIDEO -> "Gemini Veo video bana raha hai..."
+                local.isStreaming && local.activeMediaTask == MediaIntent.IMAGE -> "Image ban rahi hai (${mediaRouter.activeImageProviderLabel()})..."
+                local.isStreaming && local.activeMediaTask == MediaIntent.VIDEO -> "Video ban raha hai (${mediaRouter.activeVideoProviderLabel()})..."
                 local.isStreaming -> "LYRA likh rahi hai (${local.streamingModelLabel ?: prefs.modelFor(prefs.activeProvider)})..."
-                local.mediaMode == ChatMediaMode.IMAGE -> "Image Mode · Gemini"
-                local.mediaMode == ChatMediaMode.VIDEO -> "Video Mode · Gemini Veo"
-                !hasKey -> "${prefs.activeProvider.label} key missing — Settings me jodo"
-                local.agentToolsEnabled -> "LYRA Agent · ${prefs.modelFor(prefs.activeProvider)}"
+                !hasKey && !mediaRouter.hasLocalImageProvider() -> "${prefs.activeProvider.label} key missing — Settings me jodo"
+                local.agentToolsEnabled -> "LYRA Unified · ${prefs.modelFor(prefs.activeProvider)}"
                 else -> "LYRA Chat · ${prefs.modelFor(prefs.activeProvider)}"
             }
         )
@@ -283,10 +283,6 @@ class ChatViewModel(
         localState.update { it.copy(errorBanner = null, canRetry = false) }
     }
 
-    fun setMediaMode(mode: ChatMediaMode) {
-        localState.update { it.copy(mediaMode = mode, errorBanner = null, canRetry = false) }
-    }
-
     fun clearActionToast() {
         localState.update { it.copy(actionToast = null) }
     }
@@ -302,8 +298,13 @@ class ChatViewModel(
 
     fun retryLastPrompt(context: Context? = null) {
         val retryText = lastFailedPrompt ?: return
+        val retryAttachment = lastFailedAttachment
         lastFailedPrompt = null
+        lastFailedAttachment = null
         localState.update { it.copy(errorBanner = null, canRetry = false) }
+        if (retryAttachment != null && localState.value.pendingAttachment == null) {
+            localState.update { it.copy(pendingAttachment = retryAttachment) }
+        }
         sendPrompt(overrideText = retryText, context = context)
     }
 
@@ -327,27 +328,23 @@ class ChatViewModel(
     fun sendPrompt(overrideText: String? = null, context: Context? = null) {
         val text = (overrideText ?: localState.value.input).trim()
         val attachment = localState.value.pendingAttachment
-        val currentMode = localState.value.mediaMode
         if ((text.isEmpty() && attachment == null) || localState.value.isStreaming) return
 
-        if (currentMode != ChatMediaMode.CHAT) {
+        // Auto-detect natural Image/Video requests directly inside Chat (no separate mode tabs!)
+        val hasImageRef = attachment?.mimeType?.startsWith("image/") == true
+        val detectedMediaIntent = ChatMediaIntentDetector.detect(text, hasImageAttachment = hasImageRef)
+        if (detectedMediaIntent != MediaIntent.NONE) {
             if (context == null) {
                 localState.update { it.copy(errorBanner = "Media save karne ke liye app context unavailable hai.") }
                 return
             }
-            if (text.isEmpty()) {
-                localState.update {
-                    it.copy(
-                        errorBanner = if (currentMode == ChatMediaMode.IMAGE) {
-                            "Image banane ke liye prompt likho."
-                        } else {
-                            "Video banane ke liye prompt likho."
-                        }
-                    )
-                }
-                return
-            }
-            sendMediaPrompt(context, text, attachment, currentMode, clearInput = overrideText == null)
+            sendMediaPrompt(
+                context = context,
+                prompt = text,
+                attachment = attachment,
+                intent = detectedMediaIntent,
+                clearInput = overrideText == null
+            )
             return
         }
 
@@ -596,15 +593,18 @@ class ChatViewModel(
         context: Context,
         prompt: String,
         attachment: SelectedAttachment?,
-        mode: ChatMediaMode,
+        intent: MediaIntent,
         clearInput: Boolean
     ) {
         streamingJob?.cancel()
         streamingJob = viewModelScope.launch {
             val geminiKey = apiKeyStore.getGeminiKey().orEmpty()
-            if (geminiKey.isBlank()) {
+            val hasLocal = intent == MediaIntent.IMAGE && mediaRouter.hasLocalImageProvider()
+            if (geminiKey.isBlank() && !hasLocal) {
                 localState.update {
-                    it.copy(errorBanner = "Gemini Image/Video ke liye Voice engine me Google Gemini API key save karo.")
+                    it.copy(
+                        errorBanner = "Image/Video ke liye Voice engine me Google Gemini API key save karo (ya baad me Local Image Model add karo)."
+                    )
                 }
                 return@launch
             }
@@ -621,7 +621,7 @@ class ChatViewModel(
             chatRepo.addMessage(
                 sessionId = sessionId,
                 role = "user",
-                content = if (mode == ChatMediaMode.IMAGE) "🎨 $prompt" else "🎬 $prompt",
+                content = prompt,
                 attachmentName = refImage?.name,
                 attachmentMime = refImage?.mimeType,
                 attachmentUri = refImage?.uri
@@ -630,22 +630,33 @@ class ChatViewModel(
                 chatRepo.updateSessionTitleIfFirst(sessionId, prompt)
             }
 
+            val providerLabel = if (intent == MediaIntent.IMAGE) {
+                mediaRouter.activeImageProviderLabel()
+            } else {
+                mediaRouter.activeVideoProviderLabel()
+            }
+
             localState.update {
                 it.copy(
                     input = if (clearInput) "" else it.input,
                     pendingAttachment = null,
+                    activeMediaTask = intent,
                     isStreaming = true,
                     streamingBuffer = "",
-                    streamingModelLabel = if (mode == ChatMediaMode.IMAGE) "Gemini Image" else "Gemini Veo",
-                    streamStatusNote = if (mode == ChatMediaMode.IMAGE) "Gemini image bana rahi hai..." else "Veo video shuru ho raha hai...",
+                    streamingModelLabel = providerLabel,
+                    streamStatusNote = if (intent == MediaIntent.IMAGE) {
+                        "Image request samajh li — generate kar rahi hoon..."
+                    } else {
+                        "Video request samajh li — generate kar rahi hoon..."
+                    },
                     errorBanner = null,
                     canRetry = false
                 )
             }
             prefsRepo.incrementUsage()
 
-            if (mode == ChatMediaMode.IMAGE) {
-                val res = mediaClient.generateImage(
+            if (intent == MediaIntent.IMAGE) {
+                val res = mediaRouter.generateImage(
                     apiKey = geminiKey,
                     prompt = prompt,
                     referenceImageBase64 = refImage?.llmAttachment?.base64Data,
@@ -656,6 +667,8 @@ class ChatViewModel(
                 )
                 res.fold(
                     onSuccess = { img ->
+                        lastFailedPrompt = null
+                        lastFailedAttachment = null
                         val (file, fileName) = MediaStorageHelper.saveGeneratedToCache(
                             context = context.applicationContext,
                             bytes = img.bytes,
@@ -673,21 +686,29 @@ class ChatViewModel(
                             modelUsed = img.modelUsed
                         )
                         localState.update {
-                            it.copy(isStreaming = false, streamingBuffer = "", streamingModelLabel = null, streamStatusNote = null)
+                            it.copy(
+                                activeMediaTask = MediaIntent.NONE,
+                                isStreaming = false,
+                                streamingBuffer = "",
+                                streamingModelLabel = null,
+                                streamStatusNote = null
+                            )
                         }
                     },
                     onFailure = { err ->
                         lastFailedPrompt = prompt
+                        lastFailedAttachment = refImage
                         val msg = err.message ?: "Image generate nahi ho paayi."
                         chatRepo.addMessage(
                             sessionId = sessionId,
                             role = "model",
                             content = msg,
-                            modelUsed = "Gemini Image",
+                            modelUsed = providerLabel,
                             isError = true
                         )
                         localState.update {
                             it.copy(
+                                activeMediaTask = MediaIntent.NONE,
                                 isStreaming = false,
                                 streamingBuffer = "",
                                 streamingModelLabel = null,
@@ -699,7 +720,7 @@ class ChatViewModel(
                     }
                 )
             } else {
-                val res = mediaClient.generateVideo(
+                val res = mediaRouter.generateVideo(
                     apiKey = geminiKey,
                     prompt = prompt,
                     referenceImageBase64 = refImage?.llmAttachment?.base64Data,
@@ -710,6 +731,8 @@ class ChatViewModel(
                 )
                 res.fold(
                     onSuccess = { vid ->
+                        lastFailedPrompt = null
+                        lastFailedAttachment = null
                         val (file, fileName) = MediaStorageHelper.saveGeneratedToCache(
                             context = context.applicationContext,
                             bytes = vid.bytes,
@@ -726,21 +749,29 @@ class ChatViewModel(
                             modelUsed = vid.modelUsed
                         )
                         localState.update {
-                            it.copy(isStreaming = false, streamingBuffer = "", streamingModelLabel = null, streamStatusNote = null)
+                            it.copy(
+                                activeMediaTask = MediaIntent.NONE,
+                                isStreaming = false,
+                                streamingBuffer = "",
+                                streamingModelLabel = null,
+                                streamStatusNote = null
+                            )
                         }
                     },
                     onFailure = { err ->
                         lastFailedPrompt = prompt
+                        lastFailedAttachment = refImage
                         val msg = err.message ?: "Video generate nahi ho paaya."
                         chatRepo.addMessage(
                             sessionId = sessionId,
                             role = "model",
                             content = msg,
-                            modelUsed = "Gemini Veo",
+                            modelUsed = providerLabel,
                             isError = true
                         )
                         localState.update {
                             it.copy(
+                                activeMediaTask = MediaIntent.NONE,
                                 isStreaming = false,
                                 streamingBuffer = "",
                                 streamingModelLabel = null,
@@ -802,7 +833,13 @@ class ChatViewModel(
         val modelUsed = activeReplyModelLabel
         val sessionId = activeSessionIdFlow.value
         localState.update {
-            it.copy(isStreaming = false, streamingBuffer = "", streamingModelLabel = null, streamStatusNote = null)
+            it.copy(
+                activeMediaTask = MediaIntent.NONE,
+                isStreaming = false,
+                streamingBuffer = "",
+                streamingModelLabel = null,
+                streamStatusNote = null
+            )
         }
         if (partial.isNotEmpty() && sessionId > 0L) {
             viewModelScope.launch {
