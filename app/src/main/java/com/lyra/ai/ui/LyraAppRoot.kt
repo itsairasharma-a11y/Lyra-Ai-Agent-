@@ -93,6 +93,7 @@ import com.lyra.ai.ui.screens.settings.AdvancedSettingsScreen
 import com.lyra.ai.ui.screens.settings.AppearanceSettingsScreen
 import com.lyra.ai.ui.screens.settings.AssistantSettingsScreen
 import com.lyra.ai.ui.screens.settings.DataBackupSettingsScreen
+import com.lyra.ai.ui.screens.settings.ExternalAiSkillsScreen
 import com.lyra.ai.ui.screens.settings.PersonalSettingsScreen
 import com.lyra.ai.ui.screens.settings.SettingsScreen
 import com.lyra.ai.ui.screens.settings.SettingsViewModel
@@ -241,6 +242,7 @@ fun LyraAppRoot(
         val currentRoute = backStackEntry?.destination?.route
 
         LaunchedEffect(Unit) {
+            container.prefsRepo.ensureNewSkillCategoriesSeeded()
             BrowserController.openBrowserEvents.collect {
                 navController.navigate(LyraRoute.BROWSER.route) { launchSingleTop = true }
             }
@@ -332,6 +334,7 @@ fun LyraAppRoot(
                                     LyraRoute.SETTINGS_PERSONAL,
                                     LyraRoute.SETTINGS_ASSISTANT,
                                     LyraRoute.SETTINGS_SKILLS,
+                                    LyraRoute.SETTINGS_EXTERNAL_AI,
                                     LyraRoute.SETTINGS_DATA,
                                     LyraRoute.SETTINGS_ADVANCED,
                                     LyraRoute.SETTINGS_APPEARANCE,
@@ -642,6 +645,9 @@ fun LyraAppRoot(
                                             onOpenVoiceEngine = {
                                                 navController.navigate(LyraRoute.VOICE_ENGINE.route) { launchSingleTop = true }
                                             },
+                                            onOpenExternalAi = {
+                                                navController.navigate(LyraRoute.SETTINGS_EXTERNAL_AI.route) { launchSingleTop = true }
+                                            },
                                             onOpenLiveVoice = {
                                                 navController.navigate(LyraRoute.CALLING.route) { launchSingleTop = true }
                                             },
@@ -722,6 +728,17 @@ fun LyraAppRoot(
                                     Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
                                         SkillsSettingsScreen(
                                             viewModel = settingsVm,
+                                            onBack = { navController.popBackStack() }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.SETTINGS_EXTERNAL_AI.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        ExternalAiSkillsScreen(
+                                            onOpenSkills = {
+                                                navController.navigate(LyraRoute.SETTINGS_SKILLS.route) { launchSingleTop = true }
+                                            },
                                             onBack = { navController.popBackStack() }
                                         )
                                     }

@@ -11,6 +11,7 @@ import java.io.File
 import com.lyra.ai.core.data.JournalStore
 import com.lyra.ai.core.data.MemoryStore
 import com.lyra.ai.core.data.NotificationsStore
+import com.lyra.ai.core.data.PersonalProductivityStore
 import com.lyra.ai.core.data.UnifiedMemoryEngine
 import com.lyra.ai.core.data.PreferencesRepository
 import com.lyra.ai.core.data.RoutineStore
@@ -55,6 +56,29 @@ import com.lyra.ai.core.tools.impl.SwipeScreenTool
 import com.lyra.ai.core.tools.impl.TapScreenTool
 import com.lyra.ai.core.tools.impl.TouchGuardTool
 import com.lyra.ai.core.tools.impl.TypeTextTool
+import com.lyra.ai.core.tools.impl.AddCalendarEventTool
+import com.lyra.ai.core.tools.impl.AddTodoTool
+import com.lyra.ai.core.tools.impl.AskChatGptTool
+import com.lyra.ai.core.tools.impl.AskGeminiAppTool
+import com.lyra.ai.core.tools.impl.CheckExternalAiAppsTool
+import com.lyra.ai.core.tools.impl.ClipboardReadTool
+import com.lyra.ai.core.tools.impl.ClipboardWriteTool
+import com.lyra.ai.core.tools.impl.CompleteTodoTool
+import com.lyra.ai.core.tools.impl.CraftFlowPromptTool
+import com.lyra.ai.core.tools.impl.ExpenseSummaryTool
+import com.lyra.ai.core.tools.impl.HabitCheckInTool
+import com.lyra.ai.core.tools.impl.HabitSummaryTool
+import com.lyra.ai.core.tools.impl.ListTodosTool
+import com.lyra.ai.core.tools.impl.LogExpenseTool
+import com.lyra.ai.core.tools.impl.OpenFlowAiTool
+import com.lyra.ai.core.tools.impl.OpenMapsNavigationTool
+import com.lyra.ai.core.tools.impl.OpenSystemPanelTool
+import com.lyra.ai.core.tools.impl.RunRoutineMacroTool
+import com.lyra.ai.core.tools.impl.SetVolumeTool
+import com.lyra.ai.core.tools.impl.SummarizeNotesQuizTool
+import com.lyra.ai.core.tools.impl.ToggleFlashlightTool
+import com.lyra.ai.core.tools.impl.TranslateRewriteTool
+import com.lyra.ai.core.tools.impl.WeatherTool
 import com.lyra.ai.core.tools.impl.buildTermuxApiTools
 
 class AppContainer(application: Application) {
@@ -92,6 +116,9 @@ class AppContainer(application: Application) {
 
     // Persistent background dev job manager
     val devJobManager = DevJobManager(File(application.filesDir, "lyra_dev_jobs.json"))
+
+    // Local atomic JSON store for Todos, Expenses, and Habit streaks
+    val productivityStore = PersonalProductivityStore(File(application.filesDir, "lyra_productivity.json"))
 
     // Unified 5-layer memory engine (wraps existing Room, MemoryStore, ChatRepository, DevJobManager)
     val unifiedMemory = UnifiedMemoryEngine(
@@ -154,6 +181,35 @@ class AppContainer(application: Application) {
 
         // Part 0 Shizuku free-form shell tool (off by default in Settings → Advanced)
         register(ShizukuShellTool(shizukuBridge, prefsRepo, safetyGate))
+
+        // External AI Apps Skill Pack (ChatGPT, Gemini, Flow AI, Translator, Notes/Quiz)
+        register(AskChatGptTool())
+        register(AskGeminiAppTool())
+        register(OpenFlowAiTool())
+        register(CraftFlowPromptTool())
+        register(CheckExternalAiAppsTool())
+        register(TranslateRewriteTool(llmRouter.geminiClient, apiKeyStore, prefsRepo))
+        register(SummarizeNotesQuizTool(llmRouter.geminiClient, apiKeyStore, prefsRepo, journalStore))
+
+        // Device Controls (Play-Policy compliant)
+        register(ToggleFlashlightTool())
+        register(SetVolumeTool())
+        register(OpenSystemPanelTool())
+        register(ClipboardReadTool())
+        register(ClipboardWriteTool())
+        register(OpenMapsNavigationTool())
+
+        // Productivity, Weather & Daily Routine Macros
+        register(AddCalendarEventTool())
+        register(AddTodoTool(productivityStore))
+        register(ListTodosTool(productivityStore))
+        register(CompleteTodoTool(productivityStore))
+        register(LogExpenseTool(productivityStore))
+        register(ExpenseSummaryTool(productivityStore))
+        register(HabitCheckInTool(productivityStore))
+        register(HabitSummaryTool(productivityStore))
+        register(WeatherTool())
+        register(RunRoutineMacroTool(productivityStore))
     }
 
     val taskPlanner = TaskPlanner(toolRegistry, llmRouter, prefsRepo, apiKeyStore)

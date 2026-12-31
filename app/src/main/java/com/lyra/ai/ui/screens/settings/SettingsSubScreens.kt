@@ -66,7 +66,7 @@ import com.lyra.ai.ui.components.ToggleRow
 import com.lyra.ai.ui.theme.LyraThemeTokens
 
 @Composable
-private fun SettingsSubScreenScaffold(
+internal fun SettingsSubScreenScaffold(
     title: String,
     statusMessage: String?,
     statusError: Boolean,
@@ -302,6 +302,9 @@ fun SkillsSettingsScreen(
                     ToolCategory.COMMUNICATION -> "Contacts search, SMS draft, call"
                     ToolCategory.MEMORY -> "remember_fact, forget_fact, list_memories"
                     ToolCategory.TERMUX -> "Run commands via Termux bridge"
+                    ToolCategory.EXTERNAL_AI -> "ChatGPT, Gemini, Flow AI, translator & quiz"
+                    ToolCategory.PRODUCTIVITY -> "Calendar, todos, expenses, habits, weather & routines"
+                    ToolCategory.DEVICE_CONTROLS -> "Flashlight, volume, system panels, clipboard & Maps"
                     else -> "Always on"
                 }
                 ToggleRow(

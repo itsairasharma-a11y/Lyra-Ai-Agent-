@@ -7,7 +7,10 @@ enum class ToolCategory(val label: String, val canDisable: Boolean = true) {
     SYSTEM("System"),
     COMMUNICATION("Communication"),
     MEMORY("Memory"),
-    TERMUX("Termux")
+    TERMUX("Termux"),
+    EXTERNAL_AI("External AI Apps (ChatGPT, Gemini, Flow AI)"),
+    PRODUCTIVITY("Productivity (Calendar, Todos, Expenses, Habits)"),
+    DEVICE_CONTROLS("Device Controls (Torch, Volume, Panels, Maps)")
 }
 
 enum class ExecutionMode(val badge: String) {

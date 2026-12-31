@@ -163,7 +163,16 @@ data class UserPrefs(
         .toSet()
 
     companion object {
-        val DEFAULT_ENABLED_CATEGORIES = setOf("CORE", "SYSTEM", "COMMUNICATION", "MEMORY", "TERMUX")
+        val DEFAULT_ENABLED_CATEGORIES = setOf(
+            "CORE",
+            "SYSTEM",
+            "COMMUNICATION",
+            "MEMORY",
+            "TERMUX",
+            "EXTERNAL_AI",
+            "PRODUCTIVITY",
+            "DEVICE_CONTROLS"
+        )
         const val DEFAULT_TYPING_PACKAGES =
             "com.google.android.keep,com.google.android.apps.docs.editors.docs,com.samsung.android.app.notes,com.termux,net.gsantner.markor,com.foxdebug.acode"
     }
@@ -305,6 +314,20 @@ class PreferencesRepository(private val context: Context) {
             if (enabled) current.add(category) else current.remove(category)
             current.add("CORE")
             p[KEY_ENABLED_TOOL_CATEGORIES] = current
+            p[KEY_UPDATED_AT] = System.currentTimeMillis()
+        }
+    }
+
+    suspend fun ensureNewSkillCategoriesSeeded() {
+        context.lyraDataStore.edit { p ->
+            if (p[KEY_SKILLS_EXT_V2_SEEDED] == true) return@edit
+            val current = (p[KEY_ENABLED_TOOL_CATEGORIES] ?: UserPrefs.DEFAULT_ENABLED_CATEGORIES).toMutableSet()
+            current.add("CORE")
+            current.add("EXTERNAL_AI")
+            current.add("PRODUCTIVITY")
+            current.add("DEVICE_CONTROLS")
+            p[KEY_ENABLED_TOOL_CATEGORIES] = current
+            p[KEY_SKILLS_EXT_V2_SEEDED] = true
             p[KEY_UPDATED_AT] = System.currentTimeMillis()
         }
     }
@@ -486,6 +509,7 @@ class PreferencesRepository(private val context: Context) {
         private val KEY_UPDATE_LAST_ETAG = stringPreferencesKey("update_last_etag")
         private val KEY_UPDATE_SKIPPED_CODE = intPreferencesKey("update_skipped_version_code")
         private val KEY_UPDATE_SNOOZE_UNTIL_MS = longPreferencesKey("update_snooze_until_ms")
+        private val KEY_SKILLS_EXT_V2_SEEDED = booleanPreferencesKey("skills_ext_v2_seeded")
         private val KEY_UPDATED_AT = longPreferencesKey("updated_at")
     }
 }

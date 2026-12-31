@@ -246,7 +246,14 @@ class TaskDispatcher(
                 Regex("""\b(remember that|yaad rakh|yaad rakho|save to journal|diary me likh)\b"""),
                 Regex("""\b(run command|execute|pkg install|pip install|npm install|search web|google search)\b"""),
                 Regex("""\b(create|build)\s+(an?\s+)?([a-z0-9_-]+\s+){0,2}(app|apk|project|website|script|api)\b"""),
-                Regex("""\b(app banao|website banao|apk banao|bana do)\b""")
+                Regex("""\b(app banao|website banao|apk banao|bana do)\b"""),
+                Regex("""\b(ask|pu[cs]ho|send to|bhejo)\s+(chatgpt|gemini( app)?|flow( ai)?)\b"""),
+                Regex("""\b(chatgpt|gemini app|flow ai)\s+(pe|par|me|se|ko|prompt)\b"""),
+                Regex("""\b(add (a )?(todo|task|event|meeting)|(show|my|mera|check|get)\s+(todo|task)s?(\s+list)?|todo (add|complete|done)|expense (log|add|summary)|kharch[ae]? (likh|add|batao|summary)|habit (check ?in|streak|list))\b"""),
+                Regex("""\b(good night|focus mode|study mode|morning briefing)\b"""),
+                Regex("""\b(navigate to|directions to|maps me|rasta dikhao)\b"""),
+                Regex("""\b(weather (in|of|at|for)|mausam|aaj ka mausam)\b"""),
+                Regex("""\b(translate|anuvad|rewrite|summarize notes|quiz banao|flashcards? banao)\b""")
             )
             if (strongImperatives.any { it.containsMatchIn(lower) }) return true
 
@@ -260,15 +267,17 @@ class TaskDispatcher(
             )
             if (informationalPrefixes.any { lower.startsWith(it) }) return false
             if (lower.endsWith("?")) {
-                val explicitActionWithQ = Regex("""\b(can you|please|zara)\s+(set|open|call|send|play|run|search|remember)\b""")
+                val explicitActionWithQ = Regex("""\b(can you|please|zara)\s+(set|open|call|send|play|run|search|remember|ask|check|add|log|translate|summarize)\b""")
                 if (!explicitActionWithQ.containsMatchIn(lower)) return false
             }
 
             val patterns = listOf(
-                Regex("""\b(alarm|timer|torch|flashlight|vibrate|volume|battery status|my location)\b"""),
+                Regex("""\b(alarm|timer|torch|flashlight|vibrate|volume|battery status|my location|clipboard)\b"""),
                 Regex("""\b(open|kholo|launch|chala|chalao|run|execute|install|build|banao|fix bug)\b"""),
                 Regex("""\b(termux|shizuku|search web|google search|play music|gaana bajao|pause|next song)\b"""),
-                Regex("""\b(remember|yaad rakh|yaad rakho|touch guard)\b""")
+                Regex("""\b(remember|yaad rakh|yaad rakho|touch guard)\b"""),
+                Regex("""\b(chatgpt|gemini app|flow ai|todo|expense|kharch|habit|streak|calendar|weather|mausam|maps|directions|translate|rewrite|summarize|quiz|flashcards?)\b"""),
+                Regex("""\b(good night|focus mode|study mode|morning briefing)\b""")
             )
             return patterns.any { it.containsMatchIn(lower) }
         }

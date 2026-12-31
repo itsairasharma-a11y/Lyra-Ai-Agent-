@@ -103,6 +103,7 @@ enum class LyraRoute(val route: String) {
     SETTINGS_PERSONAL("settings_personal"),
     SETTINGS_ASSISTANT("settings_assistant"),
     SETTINGS_SKILLS("settings_skills"),
+    SETTINGS_EXTERNAL_AI("settings_external_ai"),
     SETTINGS_DATA("settings_data"),
     SETTINGS_ADVANCED("settings_advanced"),
     SETTINGS_APPEARANCE("settings_appearance"),

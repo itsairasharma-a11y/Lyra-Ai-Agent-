@@ -32,6 +32,7 @@ import androidx.compose.material.icons.outlined.PhoneInTalk
 import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Replay
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.TouchApp
@@ -62,6 +63,7 @@ fun SettingsScreen(
     onOpenPersonal: () -> Unit,
     onOpenAssistant: () -> Unit,
     onOpenVoiceEngine: () -> Unit,
+    onOpenExternalAi: () -> Unit,
     onOpenLiveVoice: () -> Unit,
     onOpenTyping: () -> Unit,
     onOpenAgenticMode: () -> Unit,
@@ -152,6 +154,15 @@ fun SettingsScreen(
                     icon = Icons.Outlined.RecordVoiceOver,
                     testTag = "settings_voice_engine_row",
                     onClick = onOpenVoiceEngine
+                )
+            }
+            item {
+                SettingsRowCard(
+                    title = "External AI Apps",
+                    subtitle = "ChatGPT, Gemini & Flow AI prompt handoff panel",
+                    icon = Icons.Outlined.SmartToy,
+                    testTag = "settings_external_ai_row",
+                    onClick = onOpenExternalAi
                 )
             }
             if (FeatureFlags.ENABLE_LIVE_VOICE) {
