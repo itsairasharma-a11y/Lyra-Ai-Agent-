@@ -90,10 +90,22 @@ class GeminiLiveClient(
      * Paginates `v1beta/models` (and falls back to `v1alpha/models` if 0 live models are advertised).
      * Returns emptyList() cleanly if the key is valid but REST metadata omits live tags — callers then probe WS directly.
      */
-    suspend fun listLiveModels(apiKey: String): Result<List<String>> = withContext(Dispatchers.IO) {
+    suspend fun listLiveModels(
+        apiKey: String,
+        forceRefresh: Boolean = false
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Gemini API key missing hai."))
+        }
+        val keySig = cleanKey.hashCode()
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            cachedDiscoveredModels?.let { cache ->
+                if (cache.keyHash == keySig && (now - cache.fetchedAtMs) < DISCOVERY_CACHE_MS) {
+                    return@withContext Result.success(cache.models)
+                }
+            }
         }
 
         val betaRes = fetchLiveModelsForVersion(cleanKey, API_V1_BETA)
@@ -111,6 +123,7 @@ class GeminiLiveClient(
         val betaModels = betaRes.getOrDefault(emptyList())
         if (betaModels.isNotEmpty()) {
             val sorted = sortLiveModels(betaModels)
+            cachedDiscoveredModels = DiscoveryCacheEntry(keySig, sorted, now)
             VoiceDiagnosticsLog.info("GeminiLive", "v1beta live models found (${sorted.size}): ${sorted.take(6).joinToString()}")
             return@withContext Result.success(sorted)
         }
@@ -121,6 +134,9 @@ class GeminiLiveClient(
         }
         val alphaModels = alphaRes.getOrDefault(emptyList())
         val sorted = sortLiveModels(alphaModels)
+        if (sorted.isNotEmpty()) {
+            cachedDiscoveredModels = DiscoveryCacheEntry(keySig, sorted, now)
+        }
         VoiceDiagnosticsLog.info(
             "GeminiLive",
             if (sorted.isNotEmpty()) "v1alpha live models found (${sorted.size}): ${sorted.take(6).joinToString()}"
@@ -179,13 +195,15 @@ class GeminiLiveClient(
         preferredModelId: String = DEFAULT_LIVE_MODEL,
         voiceName: String = "Aoede",
         affectiveVoice: Boolean = true,
-        excludedModels: Set<String> = emptySet()
+        excludedModels: Set<String> = emptySet(),
+        onProgress: (String) -> Unit = {}
     ): Result<LiveModelResolution> = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Google Gemini API key missing hai."))
         }
         val cleanPref = preferredModelId.trim().removePrefix("models/")
+        val startedAtMs = System.currentTimeMillis()
 
         val preferredVersions = if (lastVerifiedApiVersion == API_V1_ALPHA) {
             listOf(API_V1_ALPHA, API_V1_BETA)
@@ -194,57 +212,106 @@ class GeminiLiveClient(
         }
 
         val excludedLower = excludedModels.map { it.trim().lowercase() }.toSet()
-
-        // Fast path: if we already have a verified working model (matching preference or AUTO mode),
-        // probe it directly over WebSocket first and skip the slow REST models.list round-trip.
         val cached = lastVerifiedModelId
-        if (!cached.isNullOrBlank() &&
-            cached.lowercase() !in excludedLower &&
-            (cleanPref.isBlank() || cleanPref.equals(AUTO_LIVE_MODEL, ignoreCase = true) || cleanPref.equals(cached, ignoreCase = true))
+        val fallbackGood = lastKnownGoodModelId
+
+        // 1. Direct fast probe for explicit preset/manual model (skips slow models.list REST call!)
+        if (cleanPref.isNotBlank() &&
+            !cleanPref.equals(AUTO_LIVE_MODEL, ignoreCase = true) &&
+            cleanPref.lowercase() !in excludedLower
         ) {
-            for (apiVersion in preferredVersions) {
-                val fastProbe = probeSingleCandidate(
-                    cleanKey = cleanKey,
-                    modelId = cached,
-                    apiVersion = apiVersion,
-                    voiceName = voiceName,
-                    affectiveVoice = affectiveVoice,
-                    timeoutMs = FAST_PROBE_TIMEOUT_MS
-                )
-                fastProbe.onSuccess { rttMs ->
-                    lastVerifiedApiVersion = apiVersion
-                    VoiceDiagnosticsLog.info("GeminiLive", "Fast cached connect OK: $cached ($apiVersion, ${rttMs}ms)")
-                    return@withContext Result.success(
-                        LiveModelResolution(
-                            modelId = cached,
-                            apiVersion = apiVersion,
-                            rttMs = rttMs,
-                            switchedFromPreferred = cleanPref.isNotBlank() &&
-                                !cleanPref.equals(AUTO_LIVE_MODEL, ignoreCase = true) &&
-                                !cleanPref.equals(cached, ignoreCase = true),
-                            preferredModelId = cleanPref
-                        )
+            onProgress("Connecting $cleanPref...")
+            val primaryVer = preferredVersions.first()
+            val directProbe = probeSingleCandidate(
+                cleanKey = cleanKey,
+                modelId = cleanPref,
+                apiVersion = primaryVer,
+                voiceName = voiceName,
+                affectiveVoice = affectiveVoice,
+                timeoutMs = FAST_PROBE_TIMEOUT_MS
+            )
+            directProbe.onSuccess { rttMs ->
+                lastVerifiedModelId = cleanPref
+                lastKnownGoodModelId = cleanPref
+                lastVerifiedApiVersion = primaryVer
+                VoiceDiagnosticsLog.info("GeminiLive", "Direct connect OK: $cleanPref ($primaryVer, ${rttMs}ms)")
+                return@withContext Result.success(
+                    LiveModelResolution(
+                        modelId = cleanPref,
+                        apiVersion = primaryVer,
+                        rttMs = rttMs,
+                        switchedFromPreferred = false,
+                        preferredModelId = cleanPref
                     )
-                }.onFailure { err ->
-                    val msg = err.message.orEmpty()
-                    if (msg.contains("API key galat", ignoreCase = true) ||
-                        msg.contains("Internet connection", ignoreCase = true) ||
-                        msg.contains("Quota ya rate limit", ignoreCase = true)
-                    ) {
-                        return@withContext Result.failure(err)
-                    }
-                    // Stale cached model failed (e.g. deprecated/404/1008) — drop it so we don't keep stalling.
-                    if (lastVerifiedModelId.equals(cached, ignoreCase = true)) {
-                        lastVerifiedModelId = null
-                    }
+                )
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                val msg = err.message.orEmpty()
+                if (msg.contains("API key galat", ignoreCase = true) ||
+                    msg.contains("Internet connection", ignoreCase = true) ||
+                    msg.contains("Quota ya rate limit", ignoreCase = true)
+                ) {
+                    return@withContext Result.failure(err)
+                }
+                VoiceDiagnosticsLog.warn("GeminiLive", "Direct probe failed for '$cleanPref' ($primaryVer): ${msg.take(70)}")
+            }
+        }
+
+        // 2. Fast path for cached verified / last-known-good model (usually gemini-live-1)
+        val fastModel = when {
+            !cached.isNullOrBlank() && cached.lowercase() !in excludedLower &&
+                (cleanPref.isBlank() || cleanPref.equals(AUTO_LIVE_MODEL, ignoreCase = true) || cleanPref.equals(cached, ignoreCase = true)) -> cached
+            !fallbackGood.isNullOrBlank() && fallbackGood.lowercase() !in excludedLower &&
+                !fallbackGood.equals(cleanPref, ignoreCase = true) -> fallbackGood
+            else -> null
+        }
+        if (fastModel != null) {
+            onProgress("Switching to $fastModel...")
+            val apiVersion = preferredVersions.first()
+            val fastProbe = probeSingleCandidate(
+                cleanKey = cleanKey,
+                modelId = fastModel,
+                apiVersion = apiVersion,
+                voiceName = voiceName,
+                affectiveVoice = affectiveVoice,
+                timeoutMs = FAST_PROBE_TIMEOUT_MS
+            )
+            fastProbe.onSuccess { rttMs ->
+                lastVerifiedModelId = fastModel
+                lastKnownGoodModelId = fastModel
+                lastVerifiedApiVersion = apiVersion
+                val switched = cleanPref.isNotBlank() &&
+                    !cleanPref.equals(AUTO_LIVE_MODEL, ignoreCase = true) &&
+                    !cleanPref.equals(fastModel, ignoreCase = true)
+                VoiceDiagnosticsLog.info("GeminiLive", "Fast fallback connect OK: $fastModel ($apiVersion, ${rttMs}ms, switched=$switched)")
+                return@withContext Result.success(
+                    LiveModelResolution(
+                        modelId = fastModel,
+                        apiVersion = apiVersion,
+                        rttMs = rttMs,
+                        switchedFromPreferred = switched,
+                        preferredModelId = cleanPref
+                    )
+                )
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                val msg = err.message.orEmpty()
+                if (msg.contains("API key galat", ignoreCase = true) ||
+                    msg.contains("Internet connection", ignoreCase = true) ||
+                    msg.contains("Quota ya rate limit", ignoreCase = true)
+                ) {
+                    return@withContext Result.failure(err)
+                }
+                if (lastVerifiedModelId.equals(fastModel, ignoreCase = true)) {
+                    lastVerifiedModelId = null
                 }
             }
         }
 
+        // 3. Cached models.list discovery (skips redundant HTTP if fetched in last 10 min)
         val discoveredRes = listLiveModels(cleanKey)
         if (discoveredRes.isFailure) {
             val errMsg = discoveredRes.exceptionOrNull()?.message.orEmpty()
-            // Bail out fast on bad API key or offline network
             if (errMsg.contains("API key galat", ignoreCase = true) ||
                 errMsg.contains("Internet connection", ignoreCase = true)
             ) {
@@ -255,14 +322,20 @@ class GeminiLiveClient(
         val candidates = buildLiveCandidateModels(
             preferredModelId = cleanPref,
             discovered = discovered,
-            cachedWorkingModelId = cached,
+            cachedWorkingModelId = cached ?: fallbackGood,
             excludedModels = excludedLower
         ).take(MAX_WS_PROBE_CANDIDATES)
 
         val attemptErrors = mutableListOf<String>()
 
         for (candidate in candidates) {
+            if (System.currentTimeMillis() - startedAtMs >= MAX_DISCOVERY_BUDGET_MS) {
+                VoiceDiagnosticsLog.warn("GeminiLive", "Discovery budget (${MAX_DISCOVERY_BUDGET_MS}ms) reached — stopping probe loop")
+                break
+            }
             for (apiVersion in preferredVersions) {
+                if (System.currentTimeMillis() - startedAtMs >= MAX_DISCOVERY_BUDGET_MS) break
+                onProgress("Try: $candidate ($apiVersion)...")
                 val probe = probeSingleCandidate(
                     cleanKey = cleanKey,
                     modelId = candidate,
@@ -271,8 +344,10 @@ class GeminiLiveClient(
                     affectiveVoice = affectiveVoice,
                     timeoutMs = PROBE_TIMEOUT_MS
                 )
+                var shouldBreakVersionLoop = false
                 probe.onSuccess { rttMs ->
                     lastVerifiedModelId = candidate
+                    lastKnownGoodModelId = candidate
                     lastVerifiedApiVersion = apiVersion
                     val switched = cleanPref.isNotBlank() &&
                         !cleanPref.equals(AUTO_LIVE_MODEL, ignoreCase = true) &&
@@ -291,26 +366,30 @@ class GeminiLiveClient(
                         )
                     )
                 }.onFailure { err ->
+                    if (err is CancellationException) throw err
                     val msg = err.message.orEmpty()
                     attemptErrors.add("$candidate[$apiVersion]: ${msg.take(70)}")
-                    // If auth/quota/network failed, stop hammering remaining candidates
                     if (msg.contains("API key galat", ignoreCase = true) ||
                         msg.contains("Internet connection", ignoreCase = true) ||
                         msg.contains("Quota ya rate limit", ignoreCase = true)
                     ) {
                         return@withContext Result.failure(err)
                     }
+                    // Don't burn double timeout probing v1alpha when v1beta already timed out.
+                    if (shouldSkipAlternateApiVersion(msg)) {
+                        shouldBreakVersionLoop = true
+                    }
                 }
+                if (shouldBreakVersionLoop) break
             }
         }
 
         val detail = if (attemptErrors.isNotEmpty()) {
-            attemptErrors.take(4).joinToString(" | ")
+            attemptErrors.take(3).joinToString(" | ")
         } else {
             "Koi candidate handshake pass nahi hua."
         }
-        val finalMsg = "Account pe koi working Gemini Live (BidiGenerateContent) model connect nahi hua. " +
-            "Details: $detail"
+        val finalMsg = "Working Gemini Live model connect nahi hua. Details: $detail"
         VoiceDiagnosticsLog.error("GeminiLive", finalMsg)
         Result.failure(IllegalStateException(finalMsg))
     }
@@ -450,13 +529,19 @@ class GeminiLiveClient(
             }
         })
 
-        val res = withTimeoutOrNull(timeoutMs) { outcome.await() }
-        if (res == null) {
+        return try {
+            val res = withTimeoutOrNull(timeoutMs) { outcome.await() }
+            if (res == null) {
+                runCatching { ws.cancel() }
+                Result.failure(IllegalStateException("Handshake timeout ($modelId @ $apiVersion)"))
+            } else {
+                runCatching { ws.close(1000, "Probe complete") }
+                res
+            }
+        } catch (ce: CancellationException) {
             runCatching { ws.cancel() }
-            return Result.failure(IllegalStateException("Handshake timeout ($modelId @ $apiVersion)"))
+            throw ce
         }
-        runCatching { ws.close(1000, "Probe complete") }
-        return res
     }
 
     private fun handleProbeMessage(
@@ -1419,20 +1504,34 @@ class GeminiLiveClient(
     companion object {
         const val API_V1_BETA = "v1beta"
         const val API_V1_ALPHA = "v1alpha"
-        private const val SETUP_TIMEOUT_MS = 12_000L
-        private const val FAST_PROBE_TIMEOUT_MS = 3_500L
-        private const val PROBE_TIMEOUT_MS = 4_500L
+        private const val SETUP_TIMEOUT_MS = 10_000L
+        private const val FAST_PROBE_TIMEOUT_MS = 2_500L
+        private const val PROBE_TIMEOUT_MS = 2_800L
+        private const val MAX_DISCOVERY_BUDGET_MS = 8_500L
+        private const val DISCOVERY_CACHE_MS = 10 * 60_000L
         private const val NARRATION_TIMEOUT_MS = 16_000L
-        private const val MAX_MODEL_PAGES = 5
-        private const val MAX_WS_PROBE_CANDIDATES = 10
+        private const val MAX_MODEL_PAGES = 3
+        private const val MAX_WS_PROBE_CANDIDATES = 5
 
         const val GO_AWAY_CODE = 1001
         const val IDLE_SLEEP_TIMEOUT_MS = 120_000L // 2 minutes
         const val AUTO_LIVE_MODEL = "auto"
-        const val DEFAULT_LIVE_MODEL = "gemini-3.8-live"
+        const val DEFAULT_LIVE_MODEL = "gemini-live-1"
+
+        private data class DiscoveryCacheEntry(
+            val keyHash: Int,
+            val models: List<String>,
+            val fetchedAtMs: Long
+        )
+
+        @Volatile
+        private var cachedDiscoveredModels: DiscoveryCacheEntry? = null
 
         @Volatile
         internal var lastVerifiedModelId: String? = null
+
+        @Volatile
+        internal var lastKnownGoodModelId: String? = null
 
         @Volatile
         internal var lastVerifiedApiVersion: String = API_V1_BETA
@@ -1440,6 +1539,11 @@ class GeminiLiveClient(
         private val unsupportedAffectiveModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         private val unsupportedTunedVadModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         internal const val VAD_PREFIX_PADDING_MS = 240
+
+        internal fun shouldSkipAlternateApiVersion(errorMessage: String): Boolean {
+            val lower = errorMessage.lowercase()
+            return lower.contains("timeout") || lower.contains("timed out")
+        }
 
         fun markAffectiveUnsupported(modelId: String) {
             if (modelId.isNotBlank()) unsupportedAffectiveModels.add(modelId.trim().lowercase())
@@ -1467,6 +1571,8 @@ class GeminiLiveClient(
         fun clearCapabilityCache() {
             unsupportedAffectiveModels.clear()
             unsupportedTunedVadModels.clear()
+            cachedDiscoveredModels = null
+            lastKnownGoodModelId = null
         }
 
         internal fun wsEndpointFor(apiVersion: String): String =

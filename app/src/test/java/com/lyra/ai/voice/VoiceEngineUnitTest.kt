@@ -546,6 +546,61 @@ class VoiceEngineUnitTest {
         assertFalse(candidates.any { it.equals("gemini-3.8-live", ignoreCase = true) })
         assertEquals("gemini-live-1", candidates.first())
     }
+
+    @Test
+    fun `shouldSkipAlternateApiVersion skips only timeouts and default live model is gemini-live-1`() {
+        assertEquals("gemini-live-1", GeminiLiveClient.DEFAULT_LIVE_MODEL)
+        assertTrue(GeminiLiveClient.shouldSkipAlternateApiVersion("Handshake timeout (gemini-3.8-live @ v1beta)"))
+        assertTrue(GeminiLiveClient.shouldSkipAlternateApiVersion("Connection timed out"))
+        assertFalse(GeminiLiveClient.shouldSkipAlternateApiVersion("Selected live model available nahi hai (404)"))
+        assertFalse(GeminiLiveClient.shouldSkipAlternateApiVersion("WS 1008: Model not found"))
+    }
+
+    @Test
+    fun `lastKnownGoodModelId survives clearCachedLiveModel and resets on clearCapabilityCache`() {
+        GeminiLiveClient.clearCapabilityCache()
+        GeminiLiveClient.lastVerifiedModelId = "gemini-live-1"
+        GeminiLiveClient.lastKnownGoodModelId = "gemini-live-1"
+
+        GeminiLiveClient.clearCachedLiveModel()
+        assertEquals(null, GeminiLiveClient.lastVerifiedModelId)
+        assertEquals("gemini-live-1", GeminiLiveClient.lastKnownGoodModelId)
+
+        GeminiLiveClient.clearCapabilityCache()
+        assertEquals(null, GeminiLiveClient.lastKnownGoodModelId)
+    }
+
+    @Test
+    fun `silent model watchdog rotates only after sustained loud speech with no reply`() {
+        assertFalse(
+            com.lyra.ai.core.voice.LyraLiveService.shouldRotateSilentModel(
+                loudSpeechFrames = 0,
+                firstLoudSpeechMs = 0L,
+                nowMs = 15_000L
+            )
+        )
+        assertFalse(
+            com.lyra.ai.core.voice.LyraLiveService.shouldRotateSilentModel(
+                loudSpeechFrames = 24,
+                firstLoudSpeechMs = 1_000L,
+                nowMs = 15_000L
+            )
+        )
+        assertFalse(
+            com.lyra.ai.core.voice.LyraLiveService.shouldRotateSilentModel(
+                loudSpeechFrames = 30,
+                firstLoudSpeechMs = 1_000L,
+                nowMs = 8_000L
+            )
+        )
+        assertTrue(
+            com.lyra.ai.core.voice.LyraLiveService.shouldRotateSilentModel(
+                loudSpeechFrames = 25,
+                firstLoudSpeechMs = 1_000L,
+                nowMs = 10_000L
+            )
+        )
+    }
 }
 
 

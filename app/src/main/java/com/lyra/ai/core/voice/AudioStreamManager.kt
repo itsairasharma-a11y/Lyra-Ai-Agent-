@@ -603,11 +603,16 @@ class AudioStreamManager(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching {
                 val devices = audioManager.availableCommunicationDevices
-                val preferred = devices.firstOrNull { isBluetoothDevice(it.type) }
-                    ?: devices.firstOrNull { isWiredHeadsetDevice(it.type) }
-                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                val bt = devices.firstOrNull { isBluetoothDevice(it.type) }
+                val wired = devices.firstOrNull { isWiredHeadsetDevice(it.type) }
+                val speaker = devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                val preferred = bt ?: wired ?: speaker
                 if (preferred != null) {
-                    audioManager.setCommunicationDevice(preferred)
+                    val ok = audioManager.setCommunicationDevice(preferred)
+                    if (!ok && bt != null && speaker != null && preferred === bt) {
+                        VoiceDiagnosticsLog.warn("Audio", "Bluetooth communication device rejected — falling back to speakerphone")
+                        audioManager.setCommunicationDevice(speaker)
+                    }
                 }
             }
         } else {
@@ -758,8 +763,8 @@ class AudioStreamManager(
         private const val READ_ERROR_BACKOFF_MS = 45L
         private const val STARTUP_ZERO_READ_GRACE_COUNT = 5
         private const val STARTUP_GRACE_DELAY_MS = 30L
-        private const val FLATLINE_RMS_EPSILON = 0.00001f
-        private const val FLATLINE_ZERO_FRAME_LIMIT = 90 // ~1.8s @ 20ms chunks
+        private const val FLATLINE_RMS_EPSILON = 0.00005f
+        private const val FLATLINE_ZERO_FRAME_LIMIT = 75 // ~1.5s @ 20ms chunks
         private const val BYTES_PER_MS_24K = 48L // 24 kHz mono PCM16
         private const val PLAYBACK_DRAIN_PAD_MS = 120L
         private val EMPTY_BYTES = ByteArray(0)

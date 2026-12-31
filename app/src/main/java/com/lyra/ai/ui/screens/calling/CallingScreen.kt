@@ -80,6 +80,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lyra.ai.core.data.LyraLanguage
+import com.lyra.ai.core.voice.GeminiLiveClient
 import com.lyra.ai.core.voice.LiveVoiceState
 import com.lyra.ai.core.voice.LyraLiveService
 import com.lyra.ai.ui.components.LyraOrb
@@ -89,6 +90,7 @@ import com.lyra.ai.ui.components.OutlinedNeumorphicButton
 import com.lyra.ai.ui.components.RoundIconButton
 import com.lyra.ai.ui.screens.settings.SettingsViewModel
 import com.lyra.ai.ui.theme.LyraThemeTokens
+import kotlinx.coroutines.delay
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -130,6 +132,7 @@ fun CallingScreen(
     var permissionMessage by remember { mutableStateOf<String?>(null) }
     var endingSession by remember { mutableStateOf(false) }
     var autoConnectTriggered by remember { mutableStateOf(false) }
+    var slowConnect by remember { mutableStateOf(false) }
 
     val frameExecutor = remember { Executors.newSingleThreadExecutor() }
     val lastFrameSentMs = remember { AtomicLong(0L) }
@@ -227,6 +230,13 @@ fun CallingScreen(
     LaunchedEffect(liveSnapshot.state) {
         if (liveSnapshot.state in setOf(LiveVoiceState.SLEEPING, LiveVoiceState.IDLE, LiveVoiceState.ERROR)) {
             liveCameraOn = false
+        }
+        if (liveSnapshot.state == LiveVoiceState.CONNECTING) {
+            slowConnect = false
+            delay(5_000L)
+            slowConnect = true
+        } else {
+            slowConnect = false
         }
     }
 
@@ -577,11 +587,17 @@ fun CallingScreen(
                     )
                 }
 
-                if (liveSnapshot.state == LiveVoiceState.ERROR) {
+                val showRecoveryActions = liveSnapshot.state == LiveVoiceState.ERROR ||
+                    slowConnect ||
+                    liveSnapshot.zeroSignalWarning
+                if (showRecoveryActions) {
                     Spacer(modifier = Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         OutlinedNeumorphicButton(
-                            text = "Reconnect karo",
+                            text = "Retry",
                             onClick = {
                                 if (!hasMicPermission) {
                                     micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -591,6 +607,21 @@ fun CallingScreen(
                             },
                             testTag = "calling_error_reconnect_button"
                         )
+                        OutlinedNeumorphicButton(
+                            text = "Use Live 1 (GA)",
+                            onClick = {
+                                settingsViewModel.setLiveVoiceModelId(GeminiLiveClient.DEFAULT_LIVE_MODEL)
+                                if (!hasMicPermission) {
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                } else if (liveSnapshot.state == LiveVoiceState.ERROR) {
+                                    LyraLiveService.sendAction(context, LyraLiveService.ACTION_START)
+                                }
+                            },
+                            testTag = "calling_use_live_1_button"
+                        )
+                    }
+                    if (liveSnapshot.state == LiveVoiceState.ERROR) {
+                        Spacer(modifier = Modifier.height(8.dp))
                         OutlinedNeumorphicButton(
                             text = "Voice Engine",
                             onClick = onOpenVoiceEngine,

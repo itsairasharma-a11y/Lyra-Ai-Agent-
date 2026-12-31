@@ -85,6 +85,7 @@ class LyraLiveService : Service() {
     private var lastNotifiedMuted: Boolean? = null
     private var lastNotifiedDetail: String? = null
     private var sessionJob: Job? = null
+    private var refreshDebounceJob: Job? = null
     private var reconnectJob: Job? = null
     private var sessionHealthJob: Job? = null
     private var drainClearJob: Job? = null
@@ -96,6 +97,10 @@ class LyraLiveService : Service() {
     private val reconnectAttempts = AtomicInteger(0)
     private val excludedModelsThisRun = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val sessionHealthyMarked = AtomicBoolean(false)
+    private val sessionGeneration = AtomicInteger(0)
+    private val loudSpeechFramesSinceReply = AtomicInteger(0)
+    private val firstLoudSpeechMs = AtomicLong(0L)
+    private val silentRotationTriggered = AtomicBoolean(false)
     @Volatile
     private var lastAttemptedModelId: String? = null
     private var retriedWithoutAffectiveField = false
@@ -232,6 +237,8 @@ class LyraLiveService : Service() {
                 retriedWithoutAffectiveField = false
                 retriedWithoutTunedVadFields = false
                 val replay = intent.action == ACTION_WAKE
+                refreshDebounceJob?.cancel()
+                refreshDebounceJob = null
                 sessionJob?.cancel()
                 reconnectJob?.cancel()
                 sessionHealthJob?.cancel()
@@ -298,7 +305,8 @@ class LyraLiveService : Service() {
                             LiveVoiceState.CONNECTING,
                             LiveVoiceState.LISTENING,
                             LiveVoiceState.THINKING,
-                            LiveVoiceState.SPEAKING
+                            LiveVoiceState.SPEAKING,
+                            LiveVoiceState.ERROR
                         )
                     ) {
                         reconnectAttempts.set(0)
@@ -306,12 +314,37 @@ class LyraLiveService : Service() {
                         lastAttemptedModelId = null
                         retriedWithoutAffectiveField = false
                         retriedWithoutTunedVadFields = false
+                        sessionGeneration.incrementAndGet()
+                        resetSilentWatchdog()
+                        refreshDebounceJob?.cancel()
                         sessionJob?.cancel()
                         reconnectJob?.cancel()
                         sessionHealthJob?.cancel()
                         drainClearJob?.cancel()
-                        sessionJob = serviceScope.launch {
-                            startLiveSession(replayPreRoll = false, useAffectiveField = true, useTunedVadFields = true)
+                        // Stop stale audio & socket immediately while debouncing rapid preset taps
+                        audioManager.stop()
+                        activeLiveClient = null
+                        liveClient.disconnect("Switching preset")
+                        updateSnapshot {
+                            it.copy(
+                                state = LiveVoiceState.CONNECTING,
+                                activeModelId = "",
+                                amplitude = 0f,
+                                zeroSignalWarning = false,
+                                fallbackNotice = null,
+                                lastTranscript = "",
+                                lastUserTranscript = "",
+                                statusDetail = "Nayi voice settings apply ho rahi hain..."
+                            )
+                        }
+                        refreshNotification(force = true)
+                        refreshDebounceJob = serviceScope.launch {
+                            delay(PRESET_SWITCH_DEBOUNCE_MS)
+                            if (!intentionalSleepOrStop && _snapshot.value.isServiceRunning) {
+                                sessionJob = serviceScope.launch {
+                                    startLiveSession(replayPreRoll = false, useAffectiveField = true, useTunedVadFields = true)
+                                }
+                            }
                         }
                     }
                 } else {
@@ -367,6 +400,14 @@ class LyraLiveService : Service() {
             return
         }
 
+        val gen = sessionGeneration.incrementAndGet()
+        resetSilentWatchdog()
+        wasSendingSpeech.set(false)
+        // Always stop previous capture & stale WS before starting discovery so old frames/routes never leak
+        audioManager.stop()
+        activeLiveClient = null
+        liveClient.disconnect("Starting session")
+
         val prefs = app.prefsRepo.getSnapshot()
         // Always run hands-free continuous auto-VAD streaming in Live Voice.
         lastManualMode = false
@@ -381,8 +422,12 @@ class LyraLiveService : Service() {
             it.copy(
                 isServiceRunning = true,
                 state = LiveVoiceState.CONNECTING,
+                activeModelId = "",
                 muted = false,
                 pttActive = false,
+                amplitude = 0f,
+                zeroSignalWarning = false,
+                fallbackNotice = null,
                 statusDetail = "Live model dhoondh rahi hoon...",
                 overlayPermissionGranted = overlayController.canDrawOverlay(),
                 sessionResumable = liveClient.hasResumptionHandle()
@@ -396,8 +441,14 @@ class LyraLiveService : Service() {
             preferredModelId = prefs.effectiveLiveModelId(),
             voiceName = prefs.voiceName,
             affectiveVoice = prefs.affectiveVoice,
-            excludedModels = excludedModelsThisRun.toSet()
+            excludedModels = excludedModelsThisRun.toSet(),
+            onProgress = { msg ->
+                if (gen == sessionGeneration.get()) {
+                    updateSnapshot { it.copy(statusDetail = msg) }
+                }
+            }
         ).getOrElse { err ->
+            if (gen != sessionGeneration.get()) return
             releaseWakeLock()
             app.unifiedBrain.onLiveDisconnected()
             VoiceDiagnosticsLog.error("Service", "Model discovery failed: ${err.message}")
@@ -411,6 +462,7 @@ class LyraLiveService : Service() {
             refreshNotification(force = true)
             return
         }
+        if (gen != sessionGeneration.get()) return
         persistDiscoveredUnsupportedCaps()
         val modelId = resolution.modelId
         val apiVersion = resolution.apiVersion
@@ -460,12 +512,15 @@ class LyraLiveService : Service() {
 
         val callbacks = object : LiveSessionCallbacks {
             override fun onConnected(modelId: String) {
+                if (gen != sessionGeneration.get()) return
                 wasSendingSpeech.set(false)
                 sessionHealthyMarked.set(false)
+                resetSilentWatchdog()
                 scheduleSessionHealthReset()
                 val startedAudio = audioManager.start(
                     scope = serviceScope,
                     onMicPcmChunk = { bytes, _, _, amp, isSpeech ->
+                        if (gen != sessionGeneration.get()) return@start
                         if (_snapshot.value.state != LiveVoiceState.SLEEPING) {
                             if (bytes.isEmpty()) {
                                 if (wasSendingSpeech.getAndSet(false)) {
@@ -479,15 +534,66 @@ class LyraLiveService : Service() {
                                 if (_snapshot.value.state == LiveVoiceState.LISTENING) {
                                     updateSnapshot { it.copy(amplitude = amp) }
                                     updateOverlayThrottled(LiveVoiceState.LISTENING, amp)
+                                    // Silent/deaf-model watchdog: rotate automatically if model ignores loud speech
+                                    if (!audioManager.isMuted() && amp >= SILENT_WATCHDOG_RMS_THRESHOLD) {
+                                        val nowMs = System.currentTimeMillis()
+                                        firstLoudSpeechMs.compareAndSet(0L, nowMs)
+                                        val loudFrames = loudSpeechFramesSinceReply.incrementAndGet()
+                                        if (shouldRotateSilentModel(loudFrames, firstLoudSpeechMs.get(), nowMs) &&
+                                            excludedModelsThisRun.size < MAX_MODEL_ROTATIONS &&
+                                            silentRotationTriggered.compareAndSet(false, true)
+                                        ) {
+                                            serviceScope.launch {
+                                                if (gen != sessionGeneration.get() ||
+                                                    intentionalSleepOrStop ||
+                                                    _snapshot.value.state != LiveVoiceState.LISTENING
+                                                ) {
+                                                    return@launch
+                                                }
+                                                excludedModelsThisRun.add(modelId.trim().lowercase())
+                                                sessionGeneration.incrementAndGet()
+                                                sessionHealthJob?.cancel()
+                                                drainClearJob?.cancel()
+                                                liveClient.clearResumptionHandle()
+                                                liveClient.disconnect("Silent model rotation")
+                                                audioManager.stop()
+                                                VoiceDiagnosticsLog.warn(
+                                                    "Service",
+                                                    "Model '$modelId' stayed silent after $loudFrames loud speech frames — auto-rotating (${excludedModelsThisRun.size}/$MAX_MODEL_ROTATIONS)"
+                                                )
+                                                updateSnapshot {
+                                                    it.copy(
+                                                        state = LiveVoiceState.CONNECTING,
+                                                        activeModelId = "",
+                                                        amplitude = 0f,
+                                                        fallbackNotice = "Switching from $modelId (no reply)",
+                                                        statusDetail = "$modelId se jawab nahi mila — stable model par switch ho rahi hoon..."
+                                                    )
+                                                }
+                                                refreshNotification(force = true)
+                                                sessionJob?.cancel()
+                                                sessionJob = serviceScope.launch {
+                                                    startLiveSession(
+                                                        replayPreRoll = false,
+                                                        useAffectiveField = true,
+                                                        useTunedVadFields = true
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     },
                     onPlaybackAmplitude = { amp ->
+                        if (gen != sessionGeneration.get()) return@start
                         updateSnapshot { it.copy(amplitude = amp) }
                     },
                     onCaptureError = { errMsg ->
+                        if (gen != sessionGeneration.get()) return@start
                         serviceScope.launch {
+                            if (gen != sessionGeneration.get()) return@launch
                             app.unifiedBrain.onLiveDisconnected()
                             updateSnapshot {
                                 it.copy(
@@ -531,18 +637,23 @@ class LyraLiveService : Service() {
             }
 
             override fun onAudioChunk24k(pcmBytes: ByteArray) {
+                if (gen != sessionGeneration.get()) return
+                resetSilentWatchdog()
                 markSessionHealthy()
                 drainClearJob?.cancel()
                 drainClearJob = null
                 updateSnapshot { it.copy(state = LiveVoiceState.SPEAKING, statusDetail = "LYRA bol rahi hai...") }
                 refreshNotification()
                 audioManager.playPcm24k(pcmBytes) { amp ->
+                    if (gen != sessionGeneration.get()) return@playPcm24k
                     updateSnapshot { it.copy(amplitude = amp) }
                     updateOverlayThrottled(LiveVoiceState.SPEAKING, amp)
                 }
             }
 
             override fun onTranscript(text: String) {
+                if (gen != sessionGeneration.get()) return
+                resetSilentWatchdog()
                 markSessionHealthy()
                 synchronized(transcriptBuffer) {
                     if (shouldResetTranscript) {
@@ -560,6 +671,8 @@ class LyraLiveService : Service() {
             }
 
             override fun onUserTranscript(text: String) {
+                if (gen != sessionGeneration.get()) return
+                resetSilentWatchdog()
                 markSessionHealthy()
                 synchronized(userTranscriptBuffer) {
                     if (userTranscriptBuffer.length > 220) userTranscriptBuffer.setLength(0)
@@ -574,12 +687,16 @@ class LyraLiveService : Service() {
             }
 
             override fun onThinking() {
+                if (gen != sessionGeneration.get()) return
+                resetSilentWatchdog()
                 updateSnapshot { it.copy(state = LiveVoiceState.THINKING, statusDetail = "Soch rahi hoon...") }
                 updateOverlayThrottled(LiveVoiceState.THINKING, 0.35f, force = true)
                 refreshNotification()
             }
 
             override fun onInterrupted() {
+                if (gen != sessionGeneration.get()) return
+                resetSilentWatchdog()
                 drainClearJob?.cancel()
                 drainClearJob = null
                 audioManager.flushPlayback()
@@ -590,6 +707,8 @@ class LyraLiveService : Service() {
             }
 
             override fun onTurnComplete() {
+                if (gen != sessionGeneration.get()) return
+                resetSilentWatchdog()
                 shouldResetTranscript = true
                 // Persist both finalized voice transcripts into the SAME shared Chat session and clear buffers
                 val userSpoken = synchronized(userTranscriptBuffer) {
@@ -634,12 +753,14 @@ class LyraLiveService : Service() {
             }
 
             override fun onIdleTimeout() {
+                if (gen != sessionGeneration.get()) return
                 serviceScope.launch {
                     enterSleepMode("2 min shaanti ke baad sleeping (zero API cost).")
                 }
             }
 
             override fun onDisconnected(reason: String, closeCode: Int) {
+                if (gen != sessionGeneration.get()) return
                 val snap = _snapshot.value
                 if (intentionalSleepOrStop) return
 
@@ -801,9 +922,19 @@ class LyraLiveService : Service() {
         }
     }
 
+    private fun resetSilentWatchdog() {
+        loudSpeechFramesSinceReply.set(0)
+        firstLoudSpeechMs.set(0L)
+        silentRotationTriggered.set(false)
+    }
+
     private fun enterSleepMode(reason: String) {
         intentionalSleepOrStop = true
         pttTalking = false
+        sessionGeneration.incrementAndGet()
+        resetSilentWatchdog()
+        refreshDebounceJob?.cancel()
+        refreshDebounceJob = null
         sessionJob?.cancel()
         sessionJob = null
         reconnectJob?.cancel()
@@ -835,6 +966,10 @@ class LyraLiveService : Service() {
     private fun stopEverything() {
         intentionalSleepOrStop = true
         pttTalking = false
+        sessionGeneration.incrementAndGet()
+        resetSilentWatchdog()
+        refreshDebounceJob?.cancel()
+        refreshDebounceJob = null
         sessionJob?.cancel()
         sessionJob = null
         reconnectJob?.cancel()
@@ -1064,6 +1199,19 @@ class LyraLiveService : Service() {
         private const val MAX_RECONNECT_ATTEMPTS = 4
         private const val MAX_MODEL_ROTATIONS = 4
         private const val SESSION_HEALTH_STABLE_MS = 3_000L
+        private const val PRESET_SWITCH_DEBOUNCE_MS = 250L
+
+        internal const val SILENT_WATCHDOG_RMS_THRESHOLD = 0.06f
+        internal const val SILENT_WATCHDOG_MIN_LOUD_FRAMES = 25
+        internal const val SILENT_WATCHDOG_MIN_ELAPSED_MS = 9_000L
+
+        internal fun shouldRotateSilentModel(
+            loudSpeechFrames: Int,
+            firstLoudSpeechMs: Long,
+            nowMs: Long
+        ): Boolean = firstLoudSpeechMs > 0L &&
+            loudSpeechFrames >= SILENT_WATCHDOG_MIN_LOUD_FRAMES &&
+            (nowMs - firstLoudSpeechMs) >= SILENT_WATCHDOG_MIN_ELAPSED_MS
 
         private const val CAPS_PREFS_NAME = "lyra_live_caps"
         private const val KEY_UNSUPPORTED_AFFECTIVE = "unsupported_affective_models"
