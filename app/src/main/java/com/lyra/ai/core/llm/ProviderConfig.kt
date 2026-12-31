@@ -9,7 +9,7 @@ enum class LlmProviderType(
     GEMINI(
         label = "Google Gemini",
         defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta",
-        defaultModel = "gemini-3.5-flash-lite",
+        defaultModel = "gemini-2.5-flash",
         keyHint = "AIza..."
     ),
     OPENROUTER(

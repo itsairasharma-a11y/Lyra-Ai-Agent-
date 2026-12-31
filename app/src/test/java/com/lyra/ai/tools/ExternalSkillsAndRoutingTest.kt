@@ -73,5 +73,22 @@ class ExternalSkillsAndRoutingTest {
         // Media generation prompts must NOT be hijacked by TaskDispatcher
         assertFalse(TaskDispatcher.looksLikeActionRequest("ek photo banao futuristic car ki"))
         assertFalse(TaskDispatcher.looksLikeActionRequest("generate a cinematic video of ocean waves"))
+
+        // Explicit external AI app requests MUST route to TaskDispatcher even if mentioning image/logo/video
+        assertTrue(TaskDispatcher.looksLikeActionRequest("tum chatgpt me LYRA AI ka ak logo image banao"))
+        assertTrue(TaskDispatcher.looksLikeActionRequest("chatgpt par weather forecast dikhao"))
+        assertTrue(TaskDispatcher.looksLikeActionRequest("gemini app me solar eclipse image banao"))
+        assertTrue(TaskDispatcher.looksLikeActionRequest("flow ai me neon city video banao"))
+    }
+
+    @Test
+    fun cleanTargetPrompt_stripsAppWrapperWords() {
+        val cleaned = ExternalAiLauncher.cleanTargetPrompt(
+            "tum chatgpt me LYRA AI ka ak logo image banao",
+            com.lyra.ai.core.tools.impl.ExternalAiApp.CHATGPT
+        )
+        assertFalse(cleaned.contains("chatgpt", ignoreCase = true))
+        assertTrue(cleaned.contains("LYRA AI", ignoreCase = true))
+        assertTrue(cleaned.contains("logo image banao", ignoreCase = true))
     }
 }

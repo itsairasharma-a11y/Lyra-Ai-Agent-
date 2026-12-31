@@ -189,10 +189,17 @@ object ChatMediaIntentDetector {
         """\b(edit\s+(this\s+)?(photo|image|pic)|remove\s+background|background\s+(hatao|change\s+karo|badlo)|cartoon\s+me\s+badlo|anime\s+style|convert\s+(this\s+)?(photo|image|pic)|restyle|colorize|enhance\s+(this\s+)?(photo|image|pic)|is\s+(photo|image|pic)\s+ko)\b"""
     )
 
+    private val externalAiTargetRegex = Regex(
+        """\b(chatgpt|chat\s*gpt|gemini\s+app|flow\s+ai)\s+(pe|par|me|mein|se|ko|prompt|app|in|on)\b|\b(in|on|via|using|with|from|use|ask|open|bhejo|pu[cs]ho)\s+(chatgpt|chat\s*gpt|gemini\s+app|flow\s+ai)\b"""
+    )
+
     fun detect(text: String, hasImageAttachment: Boolean = false): MediaIntent {
         val raw = text.trim()
         if (raw.length < 4) return MediaIntent.NONE
         val lower = raw.lowercase()
+
+        // Skip external AI app routing (e.g. "tum chatgpt me LYRA AI ka logo image banao")
+        if (externalAiTargetRegex.containsMatchIn(lower)) return MediaIntent.NONE
 
         // Skip questions or requests asking for instructions / prompts rather than media output
         if (informationalPhrasesRegex.containsMatchIn(lower)) return MediaIntent.NONE

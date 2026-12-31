@@ -112,31 +112,167 @@ class GitHubRepoSourceConnector(
         val details = githubConnector.getRepositoryDetails(owner, repo).getOrElse {
             return Result.failure(it)
         }
-        val zipUrl = details.releaseZipUrl
-            ?: githubConnector.zipballUrlFor(owner, repo, details.defaultBranch)
-        val stageDir = File(stagingRoot, "stage_${UUID.randomUUID().toString().take(8)}").apply { mkdirs() }
-        val zipFile = File(stageDir, "repo.zip")
-        val dlRes = githubConnector.downloadFile(zipUrl, zipFile)
-        if (dlRes.isFailure) {
+        val branch = details.defaultBranch.ifBlank { "main" }
+        val treePaths = githubConnector.fetchRepoTreePaths(owner, repo, branch).getOrNull()
+
+        // If tree is large (> MAX_ZIP_ENTRIES - 16) or clearly a multi-skill catalog / huge app repo,
+        // stage ONLY the skill manifests, SKILL.md files, README, and small entry scripts directly!
+        val isLargeRepo = treePaths != null && treePaths.size > 240
+        if (!isLargeRepo) {
+            val zipUrl = details.releaseZipUrl
+                ?: githubConnector.zipballUrlFor(owner, repo, branch)
+            val stageDir = File(stagingRoot, "stage_${UUID.randomUUID().toString().take(8)}").apply { mkdirs() }
+            val zipFile = File(stageDir, "repo.zip")
+            val dlRes = githubConnector.downloadFile(zipUrl, zipFile)
+            if (dlRes.isSuccess) {
+                val extractDir = File(stageDir, "unpacked")
+                val extractRes = parser.extractZipSafely(zipFile, extractDir)
+                zipFile.delete()
+                if (extractRes.isSuccess) {
+                    val parsed = parser.parseAndValidateDirectory(
+                        dir = extractDir,
+                        sourceType = SkillSourceType.GITHUB_REPO,
+                        sourceLocation = details.htmlUrl
+                    )
+                    if (parsed.isSuccess) return parsed
+                }
+            }
             stageDir.deleteRecursively()
-            return Result.failure(dlRes.exceptionOrNull() ?: IllegalStateException("Repo download failed"))
         }
-        val extractDir = File(stageDir, "unpacked")
-        val extractRes = parser.extractZipSafely(zipFile, extractDir)
-        zipFile.delete()
-        if (extractRes.isFailure) {
-            stageDir.deleteRecursively()
-            return Result.failure(extractRes.exceptionOrNull() ?: IllegalStateException("ZIP extraction failed"))
-        }
-        val parsed = parser.parseAndValidateDirectory(
-            dir = extractDir,
-            sourceType = SkillSourceType.GITHUB_REPO,
-            sourceLocation = details.htmlUrl
+
+        // Smart targeted staging via GitHub tree + raw file fetch (handles huge multi-thousand-file repos cleanly)
+        return stageLightweightFromGitHubTree(
+            owner = owner,
+            repo = repo,
+            branch = branch,
+            details = details,
+            treePaths = treePaths.orEmpty(),
+            stagingRoot = stagingRoot
         )
-        if (parsed.isFailure) {
+    }
+
+    private suspend fun stageLightweightFromGitHubTree(
+        owner: String,
+        repo: String,
+        branch: String,
+        details: com.lyra.ai.core.skills.model.GitHubRepoSummary,
+        treePaths: List<String>,
+        stagingRoot: File
+    ): Result<StagedSkillPackage> {
+        val stageDir = File(stagingRoot, "stage_${UUID.randomUUID().toString().take(8)}").apply { mkdirs() }
+        val unpackDir = File(stageDir, "unpacked").apply { mkdirs() }
+
+        return runCatching {
+            val topManifests = treePaths.filter { p ->
+                val name = p.substringAfterLast('/')
+                name.equals("lyra-skill.json", true) ||
+                    name.equals("skill.json", true) ||
+                    name.equals("SKILL.md", true)
+            }.sortedBy { it.count { ch -> ch == '/' } }
+
+            val topSkillFile = topManifests.firstOrNull { !it.contains('/') } ?: topManifests.firstOrNull()
+            val filesWritten = mutableListOf<String>()
+
+            if (topSkillFile != null) {
+                val parentPrefix = topSkillFile.substringBeforeLast('/', "")
+                val siblings = if (parentPrefix.isEmpty()) {
+                    treePaths.filter { !it.contains('/') }
+                } else {
+                    treePaths.filter { it.startsWith("$parentPrefix/") }
+                }
+                val candidateFiles = (listOf(topSkillFile) + siblings.filter { p ->
+                    val lc = p.lowercase()
+                    lc.endsWith(".md") || lc.endsWith(".json") || lc.endsWith(".py") ||
+                        lc.endsWith(".js") || lc.endsWith(".sh") || lc.endsWith(".txt")
+                }).distinct().take(12)
+
+                for (relPath in candidateFiles) {
+                    val raw = githubConnector.fetchRepoFileText(owner, repo, branch, relPath).getOrNull() ?: continue
+                    val target = SkillPackageParser.resolveConfinedFile(unpackDir, relPath)
+                    target.parentFile?.mkdirs()
+                    target.writeText(raw.take(256_000), Charsets.UTF_8)
+                    filesWritten.add(relPath)
+                }
+
+                // If repo has many nested SKILL.md skills (e.g. skill collections), also generate a root catalog SKILL.md
+                if (topManifests.size > 1 && !filesWritten.any { it.equals("SKILL.md", true) || it.equals("lyra-skill.json", true) || it.equals("skill.json", true) }) {
+                    val sampleSkills = topManifests.take(35).joinToString("\n") { "- `$it`" }
+                    val catalogMd = """
+                        ---
+                        name: ${details.name}
+                        description: ${details.description.replace('\n', ' ').take(180)}
+                        author: $owner
+                        repository: ${details.htmlUrl}
+                        runtime: instruction
+                        tags: [${details.topics.take(6).joinToString(", ")}]
+                        ---
+                        # ${details.name}
+
+                        ${details.description}
+
+                        Repository: ${details.htmlUrl} (${details.stars} stars)
+                        Included / discovered skill manifests (${topManifests.size} total):
+                        $sampleSkills
+                    """.trimIndent()
+                    File(unpackDir, "SKILL.md").writeText(catalogMd, Charsets.UTF_8)
+                    filesWritten.add("SKILL.md")
+                }
+            } else {
+                // If treePaths was empty (e.g. GitHub tree API rate-limited or truncated), probe standard files directly via raw fetch
+                if (treePaths.isEmpty()) {
+                    for (probePath in listOf("lyra-skill.json", "skill.json", "SKILL.md")) {
+                        val raw = githubConnector.fetchRepoFileText(owner, repo, branch, probePath).getOrNull()
+                        if (!raw.isNullOrBlank()) {
+                            val target = SkillPackageParser.resolveConfinedFile(unpackDir, probePath)
+                            target.writeText(raw.take(256_000), Charsets.UTF_8)
+                            filesWritten.add(probePath)
+                            break
+                        }
+                    }
+                }
+
+                if (filesWritten.isEmpty()) {
+                    val readmePath = treePaths.firstOrNull {
+                        it.equals("README.md", true) || it.equals("readme.md", true)
+                    } ?: "README.md"
+                    val readmeSnippet = githubConnector.fetchRepoFileText(owner, repo, branch, readmePath)
+                        .getOrNull()
+                        ?.take(16_000)
+                        .orEmpty()
+                    val summaryMd = """
+                        ---
+                        name: ${details.name}
+                        description: ${details.description.replace('\n', ' ').take(180)}
+                        author: $owner
+                        repository: ${details.htmlUrl}
+                        runtime: instruction
+                        tags: [${details.topics.take(6).joinToString(", ")}]
+                        ---
+                        # ${details.name}
+
+                        ${details.description}
+
+                        Source: ${details.htmlUrl} · Language: ${details.language.ifBlank { "Multi-language" }} · Stars: ${details.stars}
+
+                        ${if (readmeSnippet.isNotBlank()) "## Repository Overview\n\n$readmeSnippet" else ""}
+                    """.trimIndent()
+                    File(unpackDir, "SKILL.md").writeText(summaryMd, Charsets.UTF_8)
+                    filesWritten.add("SKILL.md")
+                }
+            }
+
+            require(filesWritten.isNotEmpty()) {
+                "Repository se koi valid skill ya README file fetch nahi ho saki."
+            }
+
+            parser.parseAndValidateDirectory(
+                dir = unpackDir,
+                sourceType = SkillSourceType.GITHUB_REPO,
+                sourceLocation = details.htmlUrl
+            ).getOrThrow()
+        }.onFailure {
             stageDir.deleteRecursively()
         }
-        return parsed
     }
 }
 
@@ -247,14 +383,24 @@ class SkillRepositoryManager(
         val dl = githubConnector.downloadFile(zipUrl, zipFile)
         if (dl.isFailure) {
             stageDir.deleteRecursively()
-            return Result.failure(dl.exceptionOrNull() ?: IllegalStateException("Release download failed"))
+            val err = dl.exceptionOrNull()
+            if (isOversizedArchiveError(err)) {
+                return GitHubRepoSourceConnector(githubConnector, parser)
+                    .stageFromSource("$owner/$repo", stagingRoot)
+            }
+            return Result.failure(err ?: IllegalStateException("Release download failed"))
         }
         val unpackDir = File(stageDir, "unpacked")
         val ex = parser.extractZipSafely(zipFile, unpackDir)
         zipFile.delete()
         if (ex.isFailure) {
             stageDir.deleteRecursively()
-            return Result.failure(ex.exceptionOrNull() ?: IllegalStateException("Release extraction failed"))
+            val err = ex.exceptionOrNull()
+            if (isOversizedArchiveError(err)) {
+                return GitHubRepoSourceConnector(githubConnector, parser)
+                    .stageFromSource("$owner/$repo", stagingRoot)
+            }
+            return Result.failure(err ?: IllegalStateException("Release extraction failed"))
         }
         val parsed = parser.parseAndValidateDirectory(
             dir = unpackDir,
@@ -263,6 +409,11 @@ class SkillRepositoryManager(
         )
         if (parsed.isFailure) stageDir.deleteRecursively()
         return parsed
+    }
+
+    private fun isOversizedArchiveError(err: Throwable?): Boolean {
+        val msg = err?.message.orEmpty().lowercase()
+        return msg.contains("size limit") || msg.contains("entry limit") || msg.contains("mb")
     }
 
     override suspend fun stageFromLocalUri(context: Context, uri: Uri): Result<StagedSkillPackage> =
@@ -285,7 +436,7 @@ class SkillRepositoryManager(
                                 if (r <= 0) break
                                 total += r
                                 if (total > SkillPackageParser.MAX_UNCOMPRESSED_BYTES) {
-                                    error("Local ZIP size 20 MB limit se zyada hai.")
+                                    error("Local ZIP size ${SkillPackageParser.MAX_UNCOMPRESSED_BYTES / (1024 * 1024)} MB limit se zyada hai.")
                                 }
                                 fos.write(buf, 0, r)
                             }

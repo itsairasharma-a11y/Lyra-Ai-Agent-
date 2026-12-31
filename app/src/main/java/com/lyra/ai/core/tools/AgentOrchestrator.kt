@@ -32,6 +32,25 @@ class AgentOrchestrator(
         dependencyContext: String,
         onStepUpdate: (activeTool: String?, summary: String) -> Unit
     ): ToolResult {
+        val directExternalTool = matchDirectExternalAiTool(subTask.goal)
+        if (directExternalTool != null) {
+            val tool = toolRegistry.getTool(directExternalTool)
+            if (tool != null && toolRegistry.isToolEnabled(tool)) {
+                onStepUpdate(tool.name, "Opening via ${tool.name}...")
+                val res = runCatching {
+                    tool.execute(context, mapOf("prompt" to subTask.goal))
+                }.getOrElse { err ->
+                    ToolResult(false, "${tool.name} failed: ${err.message}")
+                }
+                safetyGate.logAction(
+                    tool = tool,
+                    decision = if (res.ok) "AUTO" else "FAILED",
+                    summary = res.summary
+                )
+                return res
+            }
+        }
+
         val prefs = prefsRepo.getSnapshot()
         val apiKey = llmRouter.resolveExecutionKey(prefs, apiKeyStore)
         if (apiKey.isBlank()) {
@@ -257,6 +276,16 @@ class AgentOrchestrator(
                     else -> ParsedStep(action = "invalid")
                 }
             }.getOrElse { ParsedStep(action = "invalid") }
+        }
+    }
+
+    private fun matchDirectExternalAiTool(goal: String): String? {
+        val lower = goal.trim().lowercase()
+        return when {
+            Regex("""\b(chatgpt|chat\s*gpt)\b""").containsMatchIn(lower) -> "ask_chatgpt"
+            Regex("""\bgemini\s+app\b""").containsMatchIn(lower) -> "ask_gemini_app"
+            Regex("""\bflow\s+ai\b""").containsMatchIn(lower) -> "open_flow_ai"
+            else -> null
         }
     }
 }

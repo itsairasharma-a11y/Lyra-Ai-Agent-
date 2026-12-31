@@ -71,7 +71,7 @@ class SkillPackageParser : ISkillPackageParser {
                         if (read <= 0) break
                         totalBytes += read
                         if (totalBytes > MAX_UNCOMPRESSED_BYTES) {
-                            error("ZIP archive exceeds max uncompressed size (20 MB).")
+                            error("ZIP archive exceeds max uncompressed size (${MAX_UNCOMPRESSED_BYTES / (1024 * 1024)} MB).")
                         }
                         if (zipSize > 1024L && totalBytes > zipSize * MAX_EXPANSION_RATIO && totalBytes > 2L * 1024L * 1024L) {
                             error("Suspicious ZIP expansion ratio detected (possible zip bomb).")
@@ -125,16 +125,20 @@ class SkillPackageParser : ISkillPackageParser {
         val jsonManifestFile = listOf("lyra-skill.json", "skill.json", "manifest.json")
             .map { File(dir, it) }
             .firstOrNull { it.exists() && it.isFile }
-            ?: dir.walkTopDown().maxDepth(2).firstOrNull {
-                it.isFile && it.name in setOf("lyra-skill.json", "skill.json")
-            }
+            ?: dir.walkTopDown().maxDepth(5)
+                .filter { it.isFile && it.name in setOf("lyra-skill.json", "skill.json") }
+                .minByOrNull { it.relativeTo(dir).path.count { ch -> ch == '/' || ch == '\\' } }
 
         val skillMdFile = listOf("SKILL.md", "skill.md")
             .map { File(dir, it) }
             .firstOrNull { it.exists() && it.isFile }
-            ?: dir.walkTopDown().maxDepth(2).firstOrNull {
-                it.isFile && it.name.equals("SKILL.md", ignoreCase = true)
-            }
+            ?: dir.walkTopDown().maxDepth(5)
+                .filter { it.isFile && it.name.equals("SKILL.md", ignoreCase = true) }
+                .minByOrNull { it.relativeTo(dir).path.count { ch -> ch == '/' || ch == '\\' } }
+
+        val readmeFallback = listOf("README.md", "readme.md", "Readme.md")
+            .map { File(dir, it) }
+            .firstOrNull { it.exists() && it.isFile }
 
         val manifestRaw: String
         val parsedManifest: SkillManifest
@@ -155,6 +159,13 @@ class SkillPackageParser : ISkillPackageParser {
                 val fallbackId = inferIdFromSource(sourceLocation, baseDir.name)
                 val parsed = parseSkillMarkdown(manifestRaw, fallbackId, sourceLocation).getOrThrow()
                 parsedManifest = resolveRelativeEntryPoint(parsed, dir, baseDir)
+            }
+            readmeFallback != null -> {
+                val readmeText = readmeFallback.readText(Charsets.UTF_8)
+                manifestRaw = readmeText
+                val fallbackId = inferIdFromSource(sourceLocation, dir.name)
+                val parsed = parseSkillMarkdown(readmeText, fallbackId, sourceLocation).getOrThrow()
+                parsedManifest = parsed.copy(entryPoint = readmeFallback.name)
             }
             else -> {
                 error("Valid skill package nahi mila: root me 'lyra-skill.json', 'skill.json', ya 'SKILL.md' required hai.")
@@ -397,7 +408,7 @@ class SkillPackageParser : ISkillPackageParser {
 
     companion object {
         const val MAX_ZIP_ENTRIES = 256
-        const val MAX_UNCOMPRESSED_BYTES = 20L * 1024L * 1024L
+        const val MAX_UNCOMPRESSED_BYTES = 50L * 1024L * 1024L
         const val MAX_EXPANSION_RATIO = 50L
 
         fun normalizeSkillId(raw: String): String = raw

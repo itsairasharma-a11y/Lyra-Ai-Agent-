@@ -352,28 +352,35 @@ class GeminiClient(
             return@flow
         }
 
-        val candidates = buildChatCandidateModels(
-            preferredModelId = cleanPref,
-            discovered = cachedAccountModelIds,
-            cachedWorkingModelId = lastVerifiedChatModelId,
-            ignoreCooldown = false
-        ).ifEmpty {
-            // Every candidate is temporarily in cooldown: try full list fresh
+        val candidateQueue = ArrayDeque(
             buildChatCandidateModels(
                 preferredModelId = cleanPref,
                 discovered = cachedAccountModelIds,
                 cachedWorkingModelId = lastVerifiedChatModelId,
-                ignoreCooldown = true
-            )
-        }.take(MAX_FALLBACK_CANDIDATES)
+                ignoreCooldown = false
+            ).ifEmpty {
+                buildChatCandidateModels(
+                    preferredModelId = cleanPref,
+                    discovered = cachedAccountModelIds,
+                    cachedWorkingModelId = lastVerifiedChatModelId,
+                    ignoreCooldown = true
+                )
+            }.take(MAX_FALLBACK_CANDIDATES)
+        )
 
         var lastError = "Gemini se connection nahi hua. Dobara try karo."
         var emittedAnyDelta = false
+        val triedCandidates = mutableSetOf<String>()
+        var didLazyDiscovery = false
 
-        for ((candidateIdx, candidate) in candidates.withIndex()) {
+        var candidateIdx = 0
+        while (candidateQueue.isNotEmpty() && candidateIdx < MAX_FALLBACK_CANDIDATES) {
+            val candidate = candidateQueue.removeFirst()
+            if (!triedCandidates.add(candidate.lowercase())) continue
             if (candidateIdx > 0 && !emittedAnyDelta) {
-                emit(StreamEvent.Status("Slow response — fast model '$candidate' try ho raha hai..."))
+                emit(StreamEvent.Status("Working model '$candidate' try ho raha hai..."))
             }
+            candidateIdx++
             for (apiVersion in candidateApiVersions(candidate)) {
                 var includeThinking = thinkingMode
                 var retryCount = 0
@@ -503,7 +510,7 @@ class GeminiClient(
                             return@flow
                         }
                         if (fatalError != null) {
-                            emit(StreamEvent.Error(fatalError!!))
+                            emit(StreamEvent.Error(fatalError))
                             return@flow
                         }
                     } catch (e: Exception) {
@@ -548,60 +555,28 @@ class GeminiClient(
                     break
                 }
             }
-        }
 
-        // Lazy refresh of account model list once if curated fallback chain missed completely
-        if (!emittedAnyDelta && lastError.contains("404")) {
-            val fresh = listModels(cleanKey).getOrNull()?.map { it.id }.orEmpty()
-            val extra = fresh.firstOrNull { id -> candidates.none { it.equals(id, ignoreCase = true) } }
-            if (extra != null) {
-                val payload = buildChatPayload(extra, systemInstruction, history, false)
-                val req = Request.Builder()
-                    .url("$HOST/$API_V1_BETA/models/$extra:streamGenerateContent?alt=sse")
-                    .addHeader("x-goog-api-key", cleanKey)
-                    .addHeader("Accept", "text/event-stream")
-                    .post(payload.toString().toRequestBody(JSON_MEDIA))
-                    .build()
-                runCatching {
-                    okHttpClient.newCall(req).execute().use { resp ->
-                        if (resp.code in 200..299) {
-                            emit(StreamEvent.ModelSelected(extra))
-                            val stream = resp.body?.byteStream() ?: return@use
-                            BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
-                                var line: String?
-                                val buf = StringBuilder()
-                                while (reader.readLine().also { line = it } != null) {
-                                    val c = line ?: continue
-                                    when {
-                                        c.startsWith("data:") -> buf.append(c.removePrefix("data:").trim())
-                                        c.isBlank() && buf.isNotEmpty() -> {
-                                            val t = parseSseChunk(buf.toString())
-                                            buf.setLength(0)
-                                            if (t.isNotEmpty()) {
-                                                emittedAnyDelta = true
-                                                emit(StreamEvent.Delta(t))
-                                            }
-                                        }
-                                    }
-                                }
-                                if (buf.isNotEmpty()) {
-                                    val t = parseSseChunk(buf.toString())
-                                    if (t.isNotEmpty()) {
-                                        emittedAnyDelta = true
-                                        emit(StreamEvent.Delta(t))
-                                    }
-                                }
-                            }
-                            markModelHealthy(extra, API_V1_BETA)
-                            emit(StreamEvent.Done)
-                            return@flow
-                        }
-                    }
+            // If we hit a 404 and haven't fetched account's live models yet, discover them immediately into candidateQueue
+            if (!didLazyDiscovery && lastError.contains("404")) {
+                didLazyDiscovery = true
+                val fresh = listModels(cleanKey).getOrNull()?.map { it.id }.orEmpty()
+                val additions = fresh.filter { id ->
+                    val lc = id.lowercase()
+                    lc !in triedCandidates && candidateQueue.none { it.equals(id, ignoreCase = true) }
+                }
+                if (additions.isNotEmpty()) {
+                    // Prioritize active discovered models immediately next in queue
+                    additions.asReversed().forEach { candidateQueue.addFirst(it) }
                 }
             }
         }
 
-        emit(StreamEvent.Error(lastError))
+        val finalError = if (!emittedAnyDelta && lastError.contains("404") && triedCandidates.isNotEmpty()) {
+            "Tried ${triedCandidates.size} Gemini models (${triedCandidates.take(4).joinToString()}) — sab 404 mile. Settings → Voice engine me Refresh Models dabakar working model select karo."
+        } else {
+            lastError
+        }
+        emit(StreamEvent.Error(finalError))
     }.flowOn(Dispatchers.IO)
 
     private suspend fun runWithModelFallback(
@@ -609,22 +584,31 @@ class GeminiClient(
         preferredModelId: String,
         requestBlock: suspend (candidate: String, apiVersion: String) -> Result<Pair<Int, String>>
     ): Result<Pair<Int, String>> {
-        val candidates = buildChatCandidateModels(
-            preferredModelId = preferredModelId,
-            discovered = cachedAccountModelIds,
-            cachedWorkingModelId = lastVerifiedChatModelId,
-            ignoreCooldown = false
-        ).ifEmpty {
+        val candidateQueue = ArrayDeque(
             buildChatCandidateModels(
                 preferredModelId = preferredModelId,
                 discovered = cachedAccountModelIds,
                 cachedWorkingModelId = lastVerifiedChatModelId,
-                ignoreCooldown = true
-            )
-        }.take(MAX_FALLBACK_CANDIDATES)
+                ignoreCooldown = false
+            ).ifEmpty {
+                buildChatCandidateModels(
+                    preferredModelId = preferredModelId,
+                    discovered = cachedAccountModelIds,
+                    cachedWorkingModelId = lastVerifiedChatModelId,
+                    ignoreCooldown = true
+                )
+            }.take(MAX_FALLBACK_CANDIDATES)
+        )
 
         var lastError: Throwable = IllegalStateException("Gemini request fail hua.")
-        for (candidate in candidates) {
+        val tried = mutableSetOf<String>()
+        var didDiscovery = false
+        var attempts = 0
+
+        while (candidateQueue.isNotEmpty() && attempts < MAX_FALLBACK_CANDIDATES) {
+            val candidate = candidateQueue.removeFirst()
+            if (!tried.add(candidate.lowercase())) continue
+            attempts++
             for (apiVersion in candidateApiVersions(candidate)) {
                 val res = requestBlock(candidate, apiVersion)
                 if (res.isFailure) {
@@ -644,21 +628,13 @@ class GeminiClient(
                 markModelCooldown(candidate, code)
                 if (!shouldTryAlphaFor(candidate, code)) break
             }
-        }
 
-        // One final lazy refresh if every cached candidate returned 404
-        if (lastError.message.orEmpty().contains("404")) {
-            val fresh = listModels(cleanKey).getOrNull()?.map { it.id }.orEmpty()
-            val extra = fresh.firstOrNull { id -> candidates.none { it.equals(id, ignoreCase = true) } }
-            if (extra != null) {
-                val res = requestBlock(extra, API_V1_BETA)
-                if (res.isSuccess) {
-                    val (code, body) = res.getOrThrow()
-                    if (code in 200..299) {
-                        markModelHealthy(extra, API_V1_BETA)
-                        return Result.success(code to body)
-                    }
-                }
+            if (!didDiscovery && lastError.message.orEmpty().contains("404")) {
+                didDiscovery = true
+                val fresh = listModels(cleanKey).getOrNull()?.map { it.id }.orEmpty()
+                fresh.filter { id ->
+                    id.lowercase() !in tried && candidateQueue.none { it.equals(id, ignoreCase = true) }
+                }.asReversed().forEach { candidateQueue.addFirst(it) }
             }
         }
 
@@ -845,10 +821,10 @@ class GeminiClient(
         const val API_V1_BETA = "v1beta"
         const val API_V1_ALPHA = "v1alpha"
         const val BASE_URL = "$HOST/$API_V1_BETA"
-        const val DEFAULT_MODEL = "gemini-3.8-flash"
+        const val DEFAULT_MODEL = "gemini-2.5-flash"
 
         private const val MAX_MODEL_PAGES = 5
-        private const val MAX_FALLBACK_CANDIDATES = 4
+        private const val MAX_FALLBACK_CANDIDATES = 12
         internal const val FIRST_BYTE_TIMEOUT_MS = 14_000L
         internal const val SSE_STALL_TIMEOUT_MS = 18_000L
         private const val COOLDOWN_404_MS = 10 * 60_000L // 10 min skip for unavailable model
@@ -1028,19 +1004,20 @@ class GeminiClient(
             )
         )
 
-        /** Reliable fallback chain (includes 2.5 series as safety net when newer IDs are unavailable/busy). */
+        /** Reliable fallback chain prioritizing broadly available GA Gemini models before experimental previews. */
         val CHAT_FALLBACK_MODELS: List<String> = listOf(
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-3-flash-preview",
+            "gemini-2.5-pro",
+            "gemini-3.1-flash-lite-preview",
+            "gemini-3.1-pro-preview",
             "gemini-3.8-flash",
             "gemini-4-hydrogen",
             "gemini-helium",
             "gemini-3.5-flash-lite",
             "gemini-3.5-flash",
-            "gemini-3.6-flash",
-            "gemini-3.1-flash-lite",
-            "gemini-3-flash-preview",
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-            "gemini-2.5-pro"
+            "gemini-3.6-flash"
         )
 
         fun isNextGenGeminiModel(modelId: String): Boolean {

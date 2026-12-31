@@ -470,11 +470,12 @@ class GeminiMediaClient(
         )
 
         val FALLBACK_IMAGE_MODELS: List<String> = listOf(
-            "gemini-3.1-flash-image-preview",
             "gemini-2.5-flash-image",
+            "gemini-2.0-flash-preview-image-generation",
+            "gemini-3.1-flash-image-preview",
             "gemini-2.5-flash-image-preview",
-            "imagen-4.0-generate-001",
-            "imagen-4.0-fast-generate-001"
+            "imagen-4.0-fast-generate-001",
+            "imagen-4.0-generate-001"
         )
 
         val FALLBACK_VIDEO_MODELS: List<String> = listOf(
@@ -592,13 +593,15 @@ class GeminiMediaClient(
         private fun imagePriority(id: String): Int {
             val l = id.lowercase()
             return when {
-                l.contains("nano-banana") -> 0
-                l.contains("3.1") && l.contains("image") -> 1
-                l.contains("2.5") && l.contains("flash-image") && !l.contains("preview") -> 2
-                l.contains("2.5") && l.contains("image") -> 3
-                l.startsWith("gemini-") && l.contains("image") -> 4
-                l.startsWith("imagen-4") -> 5
-                else -> 6
+                l.contains("2.5") && l.contains("flash-image") && !l.contains("preview") -> 0
+                l.contains("2.5") && l.contains("image") -> 1
+                l.contains("2.0") && l.contains("image") -> 2
+                l.contains("3.1") && l.contains("image") -> 3
+                l.contains("nano-banana") && !l.contains("pro") -> 4
+                l.contains("nano-banana") -> 5
+                l.startsWith("gemini-") && l.contains("image") -> 6
+                l.startsWith("imagen-4") -> 7
+                else -> 8
             }
         }
 

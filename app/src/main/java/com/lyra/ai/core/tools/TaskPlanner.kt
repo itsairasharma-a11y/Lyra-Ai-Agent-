@@ -24,6 +24,21 @@ class TaskPlanner(
     private val apiKeyStore: ApiKeyStore
 ) {
     suspend fun plan(userRequest: String): List<PlannedSubTask> {
+        val lower = userRequest.trim().lowercase()
+        val isDirectExternalAi = Regex(
+            """\b(chatgpt|chat\s*gpt|gemini\s+app|flow\s+ai)\b"""
+        ).containsMatchIn(lower)
+        if (isDirectExternalAi) {
+            return listOf(
+                PlannedSubTask(
+                    id = "t1",
+                    title = userRequest.take(42),
+                    goal = userRequest,
+                    mode = ExecutionMode.FOREGROUND_UI
+                )
+            )
+        }
+
         val prefs = prefsRepo.getSnapshot()
         val apiKey = llmRouter.resolveExecutionKey(prefs, apiKeyStore)
         if (apiKey.isBlank()) {

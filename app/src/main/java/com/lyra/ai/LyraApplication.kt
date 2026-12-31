@@ -205,9 +205,9 @@ class AppContainer(application: Application) {
         register(ShizukuShellTool(shizukuBridge, prefsRepo, safetyGate))
 
         // External AI Apps Skill Pack (ChatGPT, Gemini, Flow AI, Translator, Notes/Quiz)
-        register(AskChatGptTool())
-        register(AskGeminiAppTool())
-        register(OpenFlowAiTool())
+        register(AskChatGptTool(screenControllerRouter))
+        register(AskGeminiAppTool(screenControllerRouter))
+        register(OpenFlowAiTool(screenControllerRouter))
         register(CraftFlowPromptTool())
         register(CheckExternalAiAppsTool())
         register(TranslateRewriteTool(llmRouter.geminiClient, apiKeyStore, prefsRepo))

@@ -228,6 +228,34 @@ class GitHubConnector(
         }
     }
 
+    override suspend fun fetchRepoFileText(
+        owner: String,
+        repo: String,
+        ref: String,
+        path: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cleanOwner = owner.trim()
+        val cleanRepo = repo.trim().removeSuffix(".git")
+        val cleanBranch = ref.ifBlank { "HEAD" }
+        val cleanPath = path.trimStart('/')
+        val hasToken = !tokenProvider().isNullOrBlank()
+        val isDefaultHost = apiBaseUrl.trimEnd('/') == DEFAULT_GITHUB_API
+        val encodedSegments = cleanPath.split('/').joinToString("/") { URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
+
+        val (url, acceptHeader) = if (!hasToken && isDefaultHost) {
+            "https://raw.githubusercontent.com/$cleanOwner/$cleanRepo/$cleanBranch/$encodedSegments" to "text/plain"
+        } else {
+            val encodedRef = URLEncoder.encode(cleanBranch, "UTF-8")
+            "${apiBaseUrl.trimEnd('/')}/repos/$cleanOwner/$cleanRepo/contents/$encodedSegments?ref=$encodedRef" to "application/vnd.github.raw+json"
+        }
+        validateDownloadUrl(url)
+        val req = buildAuthedRequest(url, accept = acceptHeader)
+        executeWithRetry(req).mapCatching { (code, body, _) ->
+            checkHttpError(code, body)
+            body
+        }
+    }
+
     override suspend fun downloadFile(
         url: String,
         targetFile: File,

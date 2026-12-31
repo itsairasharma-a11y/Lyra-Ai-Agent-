@@ -5,8 +5,10 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import com.lyra.ai.core.accessibility.ScreenControllerRouter
 import com.lyra.ai.core.data.JournalStore
 import com.lyra.ai.core.data.PreferencesRepository
+import com.lyra.ai.core.data.TypingSpeed
 import com.lyra.ai.core.llm.GeminiClient
 import com.lyra.ai.core.security.ApiKeyStore
 import com.lyra.ai.core.tools.ExecutionMode
@@ -15,6 +17,7 @@ import com.lyra.ai.core.tools.RiskLevel
 import com.lyra.ai.core.tools.ToolCategory
 import com.lyra.ai.core.tools.ToolParameter
 import com.lyra.ai.core.tools.ToolResult
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 
 enum class ExternalAiApp(
@@ -191,11 +194,79 @@ object ExternalAiLauncher {
             )
         }
     }
+    fun cleanTargetPrompt(rawPrompt: String, app: ExternalAiApp): String {
+        val cleaned = rawPrompt.trim()
+            .replace(Regex("""(?i)^(?:(?:hey|ok|hi)\s+)?lyra[,\s]+"""), "")
+            .replace(Regex("""(?i)^(?:tum|please|zara)[,\s]+"""), "")
+            .replace(Regex("""(?i)\b(?:please|zara)\b"""), " ")
+            .replace(Regex("""(?i)\b(chatgpt|chat\s*gpt|gemini(\s+app)?|flow(\s+ai)?)\s*(me|mein|par|pe|se|ko|app)?\b"""), " ")
+            .replace(Regex("""(?i)\b(in|on|via|using|use|ask|open)\s+(chatgpt|chat\s*gpt|gemini(\s+app)?|flow(\s+ai)?)\b"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim(' ', ',', ':', '-', '.')
+        return cleaned.ifBlank { rawPrompt.trim() }
+    }
+
+    suspend fun launchAndAutomate(
+        context: Context,
+        app: ExternalAiApp,
+        rawPrompt: String,
+        screenRouter: ScreenControllerRouter?
+    ): ExternalAiLaunchOutcome {
+        val cleanPrompt = cleanTargetPrompt(rawPrompt, app)
+        val outcome = launchWithPrompt(context, app, cleanPrompt)
+        if (!outcome.ok || cleanPrompt.isBlank() || screenRouter == null) return outcome
+
+        val ctrl = screenRouter.activeController() ?: return outcome
+        delay(1300L)
+        val snap = ctrl.readScreen()
+        val targetOpen = app.packages.any { snap.packageName.equals(it, ignoreCase = true) } ||
+            snap.packageName.contains("chrome", ignoreCase = true) ||
+            snap.packageName.contains("browser", ignoreCase = true)
+        if (!targetOpen) return outcome
+
+        val summaryLower = snap.textSummary.lowercase()
+        val hasInputField = summaryLower.contains("[input]")
+        val promptAlreadyVisible = summaryLower.contains(cleanPrompt.take(18).lowercase())
+
+        if (hasInputField && !promptAlreadyVisible) {
+            ctrl.typeText(cleanPrompt, realistic = false, speed = TypingSpeed.FAST)
+            delay(450L)
+        }
+        val afterTypeSnap = ctrl.readScreen()
+        val sendCoords = findActionButtonCoords(
+            afterTypeSnap.textSummary,
+            listOf("send", "submit", "ask", "generate", "create", "arrow", "bhejo")
+        )
+        return if (sendCoords != null) {
+            ctrl.tap(sendCoords.first, sendCoords.second)
+            outcome.copy(
+                message = "${app.label} me prompt auto-type karke Send tap kar diya!"
+            )
+        } else {
+            outcome
+        }
+    }
+
+    private fun findActionButtonCoords(screenSummary: String, keywords: List<String>): Pair<Float, Float>? {
+        val lineRegex = Regex("""\[tap\]\s*(.+?)\s*@\((\d+),(\d+)\)""")
+        for (line in screenSummary.lines()) {
+            val match = lineRegex.find(line) ?: continue
+            val label = match.groupValues[1].lowercase()
+            if (keywords.any { label.contains(it) }) {
+                val x = match.groupValues[2].toFloatOrNull() ?: continue
+                val y = match.groupValues[3].toFloatOrNull() ?: continue
+                if (x > 0f && y > 0f) return x to y
+            }
+        }
+        return null
+    }
 }
 
-class AskChatGptTool : LyraTool {
+class AskChatGptTool(
+    private val screenRouter: ScreenControllerRouter? = null
+) : LyraTool {
     override val name = "ask_chatgpt"
-    override val description = "Send a prompt to the ChatGPT app (clipboard backup + app share + chatgpt.com fallback)."
+    override val description = "Send a prompt to the ChatGPT app (clipboard backup + app share + chatgpt.com fallback, with auto-type & send when Accessibility is active)."
     override val category = ToolCategory.EXTERNAL_AI
     override val mode = ExecutionMode.FOREGROUND_UI
     override val risk = RiskLevel.SAFE
@@ -205,12 +276,14 @@ class AskChatGptTool : LyraTool {
 
     override suspend fun execute(context: Context, args: Map<String, String>): ToolResult {
         val prompt = args["prompt"].orEmpty().trim()
-        val outcome = ExternalAiLauncher.launchWithPrompt(context, ExternalAiApp.CHATGPT, prompt)
+        val outcome = ExternalAiLauncher.launchAndAutomate(context, ExternalAiApp.CHATGPT, prompt, screenRouter)
         return ToolResult(ok = outcome.ok, summary = outcome.message, output = outcome.message)
     }
 }
 
-class AskGeminiAppTool : LyraTool {
+class AskGeminiAppTool(
+    private val screenRouter: ScreenControllerRouter? = null
+) : LyraTool {
     override val name = "ask_gemini_app"
     override val description = "Send a prompt to the official Google Gemini app (clipboard backup + app share + gemini.google.com fallback)."
     override val category = ToolCategory.EXTERNAL_AI
@@ -222,12 +295,14 @@ class AskGeminiAppTool : LyraTool {
 
     override suspend fun execute(context: Context, args: Map<String, String>): ToolResult {
         val prompt = args["prompt"].orEmpty().trim()
-        val outcome = ExternalAiLauncher.launchWithPrompt(context, ExternalAiApp.GEMINI, prompt)
+        val outcome = ExternalAiLauncher.launchAndAutomate(context, ExternalAiApp.GEMINI, prompt, screenRouter)
         return ToolResult(ok = outcome.ok, summary = outcome.message, output = outcome.message)
     }
 }
 
-class OpenFlowAiTool : LyraTool {
+class OpenFlowAiTool(
+    private val screenRouter: ScreenControllerRouter? = null
+) : LyraTool {
     override val name = "open_flow_ai"
     override val description = "Build a polished cinematic video prompt and open Google Flow AI app (with clipboard copy and official web fallback)."
     override val category = ToolCategory.EXTERNAL_AI
@@ -248,7 +323,7 @@ class OpenFlowAiTool : LyraTool {
             style = style,
             aspectRatio = aspect
         )
-        val outcome = ExternalAiLauncher.launchWithPrompt(context, ExternalAiApp.FLOW_AI, finalPrompt)
+        val outcome = ExternalAiLauncher.launchAndAutomate(context, ExternalAiApp.FLOW_AI, finalPrompt, screenRouter)
         return ToolResult(
             ok = outcome.ok,
             summary = outcome.message,

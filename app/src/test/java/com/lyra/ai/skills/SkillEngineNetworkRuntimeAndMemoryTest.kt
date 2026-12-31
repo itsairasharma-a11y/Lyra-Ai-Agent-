@@ -556,4 +556,120 @@ class SkillEngineNetworkRuntimeAndMemoryTest {
         assertTrue(okRes.ok)
         assertTrue(okRes.output.contains("assembleDebug"))
     }
+
+    @Test
+    fun gitHubRepoSourceConnector_stagesLargeMultiSkillAndReadmeReposWithoutExceedingDownloadLimit() = runBlocking {
+        val zipballCalls = AtomicInteger(0)
+        val manyPathsJson = (1..280).joinToString(",") { i ->
+            val path = when (i) {
+                1 -> "skills/android-helper/SKILL.md"
+                2 -> "skills/android-helper/helper.py"
+                else -> "src/module_$i.ts"
+            }
+            """{"path":"$path","type":"blob"}"""
+        }
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val url = req.url.toString()
+                when {
+                    url.endsWith("/repos/sickn33/antigravity-awesome-skills") -> Response.Builder()
+                        .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                        .body(
+                            """
+                            {
+                              "full_name": "sickn33/antigravity-awesome-skills",
+                              "name": "antigravity-awesome-skills",
+                              "owner": {"login": "sickn33"},
+                              "description": "4000+ reusable AI agent skills",
+                              "html_url": "https://github.com/sickn33/antigravity-awesome-skills",
+                              "default_branch": "main",
+                              "stargazers_count": 56127,
+                              "language": "Python",
+                              "topics": ["skills", "ai"]
+                            }
+                            """.trimIndent().toResponseBody("application/json".toMediaType())
+                        ).build()
+
+                    url.contains("/repos/sickn33/antigravity-awesome-skills/git/trees/") -> Response.Builder()
+                        .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                        .body("""{"tree":[$manyPathsJson]}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+
+                    url.contains("/contents/skills/android-helper/SKILL.md") -> Response.Builder()
+                        .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                        .body("# Android Helper Skill\nAssists with Android builds.".toResponseBody("text/plain".toMediaType()))
+                        .build()
+
+                    url.contains("/contents/skills/android-helper/helper.py") -> Response.Builder()
+                        .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                        .body("print('android helper ready')".toResponseBody("text/plain".toMediaType()))
+                        .build()
+
+                    url.endsWith("/repos/CherryHQ/cherry-studio") -> Response.Builder()
+                        .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                        .body(
+                            """
+                            {
+                              "full_name": "CherryHQ/cherry-studio",
+                              "name": "cherry-studio",
+                              "owner": {"login": "CherryHQ"},
+                              "description": "Open-source AI workspace with Skills and MCP",
+                              "html_url": "https://github.com/CherryHQ/cherry-studio",
+                              "default_branch": "main",
+                              "stargazers_count": 55009,
+                              "language": "TypeScript",
+                              "topics": ["mcp", "ai-agent"]
+                            }
+                            """.trimIndent().toResponseBody("application/json".toMediaType()))
+                        .build()
+
+                    url.contains("/repos/CherryHQ/cherry-studio/git/trees/") -> Response.Builder()
+                        .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                        .body("""{"tree":[{"path":"README.md","type":"blob"},{"path":"package.json","type":"blob"}]}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+
+                    url.contains("/repos/CherryHQ/cherry-studio/contents/README.md") -> Response.Builder()
+                        .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                        .body("# Cherry Studio\nDesktop multi-model workspace.".toResponseBody("text/plain".toMediaType()))
+                        .build()
+
+                    url.contains("/zipball/") -> {
+                        zipballCalls.incrementAndGet()
+                        // Simulate oversized archive exceeding maxBytes limit
+                        Response.Builder()
+                            .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                            .header("Content-Length", (60L * 1024L * 1024L).toString())
+                            .body("oversized".toResponseBody("application/zip".toMediaType()))
+                            .build()
+                    }
+
+                    else -> Response.Builder()
+                        .request(req).protocol(Protocol.HTTP_1_1).code(404).message("Not Found")
+                        .body("""{"message":"Not Found"}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+            }
+            .build()
+
+        // Use non-default apiBaseUrl host check bypass via tokenProvider non-null -> routes through /contents/ on custom client
+        val connector = GitHubConnector(
+            apiKeyStore = apiKeyStore,
+            httpClient = client,
+            tokenProvider = { "ghp_test_token" }
+        )
+        val parser = SkillPackageParser()
+        val repoManager = SkillRepositoryManager(storage.stagingRoot, connector, parser)
+
+        // 1. Large multi-skill collection (>240 tree entries) skips zipball download and stages cleanly
+        val stagedCatalog = repoManager.stageFromUrl("sickn33/antigravity-awesome-skills").getOrThrow()
+        assertEquals(0, zipballCalls.get())
+        assertTrue(stagedCatalog.fileCount >= 1)
+        assertTrue(stagedCatalog.manifest.name.isNotBlank())
+
+        // 2. Repo whose zipball exceeds size limit falls back cleanly to README.md synthetic SKILL.md
+        val stagedReadmeFallback = repoManager.stageFromUrl("CherryHQ/cherry-studio").getOrThrow()
+        assertEquals("cherry-studio", stagedReadmeFallback.manifest.name)
+    }
 }

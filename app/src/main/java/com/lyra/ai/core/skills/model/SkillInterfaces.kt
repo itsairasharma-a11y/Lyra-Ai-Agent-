@@ -24,8 +24,9 @@ interface IGitHubConnector {
     suspend fun getRepositoryDetails(owner: String, repo: String): Result<GitHubRepoSummary>
     suspend fun listReleases(owner: String, repo: String): Result<List<GitHubReleaseInfo>>
     suspend fun fetchRepoTreePaths(owner: String, repo: String, ref: String): Result<List<String>>
-    suspend fun downloadFile(url: String, targetFile: File, maxBytes: Long = 20L * 1024L * 1024L): Result<File>
+    suspend fun downloadFile(url: String, targetFile: File, maxBytes: Long = 50L * 1024L * 1024L): Result<File>
     suspend fun fetchRawText(url: String): Result<String>
+    suspend fun fetchRepoFileText(owner: String, repo: String, ref: String, path: String): Result<String>
 }
 
 interface ISkillSourceConnector {

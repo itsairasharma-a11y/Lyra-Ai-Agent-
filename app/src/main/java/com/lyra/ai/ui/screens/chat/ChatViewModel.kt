@@ -371,7 +371,12 @@ class ChatViewModel(
         viewModelScope.launch {
             val prefs = prefsRepo.getSnapshot()
             val apiKey = llmRouter.resolveExecutionKey(prefs, apiKeyStore)
-            if (apiKey.isBlank()) {
+            val isDirectExternalAiHandoff = attachment == null &&
+                taskDispatcher != null &&
+                Regex("""\b(chatgpt|chat\s*gpt|gemini\s+app|flow\s+ai)\b""").containsMatchIn(text.lowercase()) &&
+                TaskDispatcher.looksLikeActionRequest(text)
+
+            if (apiKey.isBlank() && !isDirectExternalAiHandoff) {
                 localState.update {
                     it.copy(errorBanner = "Pehle Voice engine me ${prefs.activeProvider.label} API key save karo.")
                 }

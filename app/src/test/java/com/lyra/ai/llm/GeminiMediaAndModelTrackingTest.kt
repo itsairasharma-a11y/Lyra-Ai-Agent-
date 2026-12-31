@@ -402,4 +402,106 @@ class GeminiMediaAndModelTrackingTest {
         assertEquals("Local SD", router.activeImageProviderLabel())
         assertEquals("local-sd-model", router.generateImage("", "cat").getOrThrow().modelUsed)
     }
+
+    @Test
+    fun chatMediaIntentDetector_ignoresPromptsTargetingExternalAiApps() {
+        val detector = com.lyra.ai.core.llm.ChatMediaIntentDetector
+        assertEquals(
+            com.lyra.ai.core.llm.MediaIntent.NONE,
+            detector.detect("tum chatgpt me LYRA AI ka ak logo image banao")
+        )
+        assertEquals(
+            com.lyra.ai.core.llm.MediaIntent.NONE,
+            detector.detect("gemini app par ek mountain photo banao")
+        )
+        assertEquals(
+            com.lyra.ai.core.llm.MediaIntent.NONE,
+            detector.detect("flow ai me cinematic dragon video banao")
+        )
+        assertEquals(
+            com.lyra.ai.core.llm.MediaIntent.IMAGE,
+            detector.detect("LYRA AI ka ak logo image banao")
+        )
+    }
+
+    @Test
+    fun geminiClient_streamChat_recoversFrom404ViaFallbackAndLazyModelDiscovery() = kotlinx.coroutines.test.runTest {
+        com.lyra.ai.core.llm.GeminiClient.clearCooldowns()
+        com.lyra.ai.core.llm.GeminiClient.cachedAccountModelIds = emptyList()
+        com.lyra.ai.core.llm.GeminiClient.lastVerifiedChatModelId = null
+
+        val seenUrls = mutableListOf<String>()
+        val client = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val url = req.url.toString()
+                seenUrls += url
+                when {
+                    url.contains("/models?pageSize=") -> okhttp3.Response.Builder()
+                        .request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+                        .body(
+                            with(okhttp3.ResponseBody.Companion) {
+                                """
+                                {
+                                  "models": [
+                                    {
+                                      "name": "models/gemini-2.5-flash",
+                                      "displayName": "Gemini 2.5 Flash",
+                                      "supportedGenerationMethods": ["generateContent"]
+                                    }
+                                  ]
+                                }
+                                """.trimIndent().toResponseBody(
+                                    with(okhttp3.MediaType.Companion) { "application/json".toMediaType() }
+                                )
+                            }
+                        )
+                        .build()
+
+                    url.contains("/models/gemini-2.5-flash:streamGenerateContent") -> {
+                        val sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Sab theek hai!\"}]}}]}\n\n"
+                        okhttp3.Response.Builder()
+                            .request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+                            .body(
+                                with(okhttp3.ResponseBody.Companion) {
+                                    sse.toResponseBody(
+                                        with(okhttp3.MediaType.Companion) { "text/event-stream".toMediaType() }
+                                    )
+                                }
+                            )
+                            .build()
+                    }
+
+                    else -> okhttp3.Response.Builder()
+                        .request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(404).message("Not Found")
+                        .body(
+                            with(okhttp3.ResponseBody.Companion) {
+                                """{"error":{"message":"Model not found"}}""".toResponseBody(
+                                    with(okhttp3.MediaType.Companion) { "application/json".toMediaType() }
+                                )
+                            }
+                        )
+                        .build()
+                }
+            }
+            .build()
+
+        val gemini = com.lyra.ai.core.llm.GeminiClient(okHttpClient = client)
+        val events = mutableListOf<StreamEvent>()
+        gemini.streamChat(
+            apiKey = "AIzaTestKey123",
+            modelId = "gemini-3.5-flash-lite",
+            systemInstruction = "Help concisely",
+            history = listOf(com.lyra.ai.core.llm.LlmMessage("user", "tum kya kar rahe ho"))
+        ).collect { events += it }
+
+        val selected = events.filterIsInstance<StreamEvent.ModelSelected>().map { it.modelId }
+        val text = events.filterIsInstance<StreamEvent.Delta>().joinToString("") { it.text }
+        assertEquals(listOf("gemini-2.5-flash"), selected)
+        assertEquals("Sab theek hai!", text)
+        assertTrue(events.last() is StreamEvent.Done)
+        assertTrue(seenUrls.any { it.contains("gemini-3.5-flash-lite") })
+        assertTrue(seenUrls.any { it.contains("/models?pageSize=") })
+        com.lyra.ai.core.llm.GeminiClient.clearCooldowns()
+    }
 }
