@@ -41,6 +41,9 @@ data class AudioRouteStatus(
     val nsEnabled: Boolean = false,
     val agcEnabled: Boolean = false,
     val softwareEchoDuckingActive: Boolean = false,
+    val framesSent: Long = 0L,
+    val zeroSignalWarning: Boolean = false,
+    val playbackDrainActive: Boolean = false,
     val lastError: String? = null
 )
 
@@ -75,6 +78,8 @@ class AudioStreamManager(
     private val muted = AtomicBoolean(false)
     private val running = AtomicBoolean(false)
     private val lastModelAudioEndMs = AtomicLong(0L)
+    private val estimatedPlaybackEndMs = AtomicLong(0L)
+    private val framesSentCounter = AtomicLong(0L)
     @Volatile
     private var lastPlaybackAmplitude: Float = 0f
     @Volatile
@@ -84,6 +89,9 @@ class AudioStreamManager(
     private var audioFocusRequest: AudioFocusRequest? = null
     private val focusLostMuted = AtomicBoolean(false)
     private var audioModeModified = false
+    private var commModeActive = false
+    @Volatile
+    private var zeroSignalWarningActive = false
 
     private val _routeStatus = MutableStateFlow(AudioRouteStatus())
     val routeStatus: StateFlow<AudioRouteStatus> = _routeStatus.asStateFlow()
@@ -123,6 +131,11 @@ class AudioStreamManager(
     fun getPreRollAudioBytes(): ByteArray = ringBuffer.readAllAsPcm16Bytes()
 
     fun clearPreRoll() = ringBuffer.clear()
+
+    fun isPlaybackDrainActive(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < estimatedPlaybackEndMs.get()
+
+    fun framesSentCount(): Long = framesSentCounter.get()
 
     @SuppressLint("MissingPermission")
     fun start(
@@ -186,17 +199,42 @@ class AudioStreamManager(
         previousAudioMode = audioManager.mode
         @Suppress("DEPRECATION")
         previousSpeakerState = audioManager.isSpeakerphoneOn
-        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
         audioModeModified = true
+        applyAudioModeForSource(currentAudioSource)
         registerDeviceCallback()
         applySmartAudioRouting()
 
         audioRecord = recorder
         audioTrack = track
         energyGate.reset()
+        framesSentCounter.set(0L)
+        estimatedPlaybackEndMs.set(0L)
+        lastModelAudioEndMs.set(0L)
+        zeroSignalWarningActive = false
         running.set(true)
 
-        runCatching { recorder.startRecording() }
+        val startedOk = startRecorderVerified(recorder)
+        if (!startedOk) {
+            VoiceDiagnosticsLog.warn(
+                "Audio",
+                "${audioSourceLabel(currentAudioSource)} did not enter RECORDSTATE_RECORDING — trying fallback source"
+            )
+            val fallbackSrc = nextAudioSourceFallback(currentAudioSource)
+            if (fallbackSrc != null) {
+                val fallbackRec = createInitializedRecorder(fallbackSrc)
+                if (fallbackRec != null && startRecorderVerified(fallbackRec)) {
+                    releaseEffects()
+                    runCatching { recorder.release() }
+                    currentAudioSource = fallbackSrc
+                    audioRecord = fallbackRec
+                    attachAudioEffects(fallbackRec.audioSessionId)
+                    applyAudioModeForSource(currentAudioSource)
+                    applySmartAudioRouting()
+                } else {
+                    runCatching { fallbackRec?.release() }
+                }
+            }
+        }
         runCatching { track.play() }
 
         val channel = Channel<PlaybackPacket>(capacity = PLAYBACK_QUEUE_CAPACITY)
@@ -205,7 +243,12 @@ class AudioStreamManager(
             for (packet in channel) {
                 if (!running.get() || packet.pcmBytes.isEmpty()) continue
                 if (packet.generation != playbackGeneration.get()) continue
-                lastModelAudioEndMs.set(System.currentTimeMillis())
+                val startPlayMs = System.currentTimeMillis()
+                lastModelAudioEndMs.set(startPlayMs)
+                val chunkDurationMs = (packet.pcmBytes.size / BYTES_PER_MS_24K).coerceAtLeast(10L)
+                estimatedPlaybackEndMs.updateAndGet { prev ->
+                    maxOf(startPlayMs, prev) + chunkDurationMs + PLAYBACK_DRAIN_PAD_MS
+                }
                 val pAmp = computePcmByteAmplitude(packet.pcmBytes)
                 lastPlaybackAmplitude = pAmp
                 packet.onAmplitude(pAmp)
@@ -226,42 +269,57 @@ class AudioStreamManager(
         captureJob = scope.launch(Dispatchers.IO) {
             val frameSamples = ShortArray(CHUNK_SAMPLES)
             var pcmScratch = ByteArray(CHUNK_SAMPLES * 2)
-            var activeRecorder = recorder
+            var activeRecorder = audioRecord ?: recorder
             var consecutiveErrors = 0
+            var consecutiveZeroFrames = 0
+            var startupZeroGraceUsed = 0
+            var fallbackSourcesTried = mutableSetOf(currentAudioSource)
 
             while (isActive && running.get()) {
                 val read = runCatching { activeRecorder.read(frameSamples, 0, frameSamples.size) }.getOrDefault(AudioRecord.ERROR)
                 if (read <= 0) {
+                    if (read == 0 && startupZeroGraceUsed < STARTUP_ZERO_READ_GRACE_COUNT && framesSentCounter.get() == 0L) {
+                        startupZeroGraceUsed++
+                        delay(STARTUP_GRACE_DELAY_MS)
+                        continue
+                    }
                     consecutiveErrors++
                     if (consecutiveErrors == 1 || consecutiveErrors % 5 == 0) {
                         VoiceDiagnosticsLog.warn(
                             "Audio",
-                            "AudioRecord read error=$read on ${audioSourceLabel(currentAudioSource)} (attempt $consecutiveErrors)"
+                            "AudioRecord read=$read on ${audioSourceLabel(currentAudioSource)} (attempt $consecutiveErrors)"
                         )
                     }
                     if (consecutiveErrors >= MAX_CONSECUTIVE_READ_ERRORS) {
-                        val nextSource = nextAudioSourceFallback(currentAudioSource) ?: MediaRecorder.AudioSource.MIC
+                        val nextSource = AUDIO_SOURCE_ORDER.firstOrNull { it !in fallbackSourcesTried }
+                            ?: nextAudioSourceFallback(currentAudioSource)
                         val previousLabel = audioSourceLabel(currentAudioSource)
-                        val recovered = recreateRecorder(nextSource)
-                        if (recovered != null) {
-                            currentAudioSource = nextSource
-                            activeRecorder = recovered
-                            consecutiveErrors = 0
-                            VoiceDiagnosticsLog.info(
-                                "Audio",
-                                "AudioRecord recovered: $previousLabel -> ${audioSourceLabel(nextSource)}"
-                            )
-                            updateRouteSnapshot()
-                            continue
-                        } else {
-                            val errMsg = "Mic recover nahi hua (error $read)."
-                            _routeStatus.value = _routeStatus.value.copy(
-                                capturing = false,
-                                lastError = errMsg
-                            )
-                            onCaptureError(errMsg)
-                            break
+                        if (nextSource != null && nextSource !in fallbackSourcesTried) {
+                            fallbackSourcesTried.add(nextSource)
+                            val recovered = recreateRecorder(nextSource)
+                            if (recovered != null) {
+                                currentAudioSource = nextSource
+                                activeRecorder = recovered
+                                consecutiveErrors = 0
+                                consecutiveZeroFrames = 0
+                                startupZeroGraceUsed = 0
+                                applyAudioModeForSource(currentAudioSource)
+                                applySmartAudioRouting()
+                                VoiceDiagnosticsLog.info(
+                                    "Audio",
+                                    "AudioRecord recovered: $previousLabel -> ${audioSourceLabel(nextSource)}"
+                                )
+                                updateRouteSnapshot()
+                                continue
+                            }
                         }
+                        val errMsg = "Mic recover nahi hua (read=$read). App restart ya Bluetooth disconnect karke try karo."
+                        _routeStatus.value = _routeStatus.value.copy(
+                            capturing = false,
+                            lastError = errMsg
+                        )
+                        onCaptureError(errMsg)
+                        break
                     }
                     delay(READ_ERROR_BACKOFF_MS)
                     continue
@@ -271,17 +329,55 @@ class AudioStreamManager(
                 val amp = energyGate.computeNormalizedRms(frameSamples, read)
                 val isSpeech = energyGate.updateAndIsSpeech(amp)
                 if (muted.get()) {
+                    consecutiveZeroFrames = 0
                     onMicPcmChunk(EMPTY_BYTES, frameSamples, 0, 0f, false)
                     continue
+                }
+
+                // Flatline digital-zero detection: if OEM mic driver delivers pure 0.000 RMS continuously
+                // for ~1.8s, warn and rotate to the next capture source automatically.
+                if (amp <= FLATLINE_RMS_EPSILON) {
+                    consecutiveZeroFrames++
+                    if (isFlatlineZero(amp, consecutiveZeroFrames, FLATLINE_ZERO_FRAME_LIMIT)) {
+                        zeroSignalWarningActive = true
+                        val nextSource = AUDIO_SOURCE_ORDER.firstOrNull { it !in fallbackSourcesTried }
+                        if (nextSource != null) {
+                            val previousLabel = audioSourceLabel(currentAudioSource)
+                            fallbackSourcesTried.add(nextSource)
+                            val recovered = recreateRecorder(nextSource)
+                            if (recovered != null) {
+                                currentAudioSource = nextSource
+                                activeRecorder = recovered
+                                consecutiveZeroFrames = 0
+                                applyAudioModeForSource(currentAudioSource)
+                                applySmartAudioRouting()
+                                VoiceDiagnosticsLog.warn(
+                                    "Audio",
+                                    "Flatline 0-RMS detected on $previousLabel — switched to ${audioSourceLabel(nextSource)}"
+                                )
+                                updateRouteSnapshot()
+                                continue
+                            }
+                        }
+                    }
+                } else {
+                    if (zeroSignalWarningActive) {
+                        zeroSignalWarningActive = false
+                    }
+                    consecutiveZeroFrames = 0
                 }
 
                 ringBuffer.write(frameSamples, read)
 
                 // Never drop continuous PCM chunks; when hardware AEC is unavailable,
-                // apply gentle software echo-ducking during speaker playback instead so
-                // loud real user barge-in still passes cleanly while echo leakage is suppressed.
+                // apply gentle software echo-ducking while speaker AudioTrack is draining.
                 val hasHardwareAec = echoCanceler?.enabled == true
-                val sinceModelAudio = System.currentTimeMillis() - lastModelAudioEndMs.get()
+                val nowMs = System.currentTimeMillis()
+                val sinceModelAudio = if (nowMs < estimatedPlaybackEndMs.get()) {
+                    0L
+                } else {
+                    nowMs - lastModelAudioEndMs.get()
+                }
                 if (shouldDuckForEcho(hasHardwareAec, sinceModelAudio, amp, lastPlaybackAmplitude)) {
                     attenuatePcm16InPlace(frameSamples, read, ECHO_DUCK_FACTOR)
                 }
@@ -291,7 +387,10 @@ class AudioStreamManager(
                     pcmScratch = ByteArray(byteCount)
                 }
                 writeShortsLittleEndian(frameSamples, read, pcmScratch)
-                // Copy slice only when forwarding downstream to avoid aliasing across coroutine frames
+                val count = framesSentCounter.incrementAndGet()
+                if (count % 25L == 0L) {
+                    updateRouteSnapshot()
+                }
                 onMicPcmChunk(pcmScratch.copyOf(byteCount), frameSamples, read, amp, isSpeech)
             }
             onPlaybackAmplitude(0f)
@@ -300,7 +399,7 @@ class AudioStreamManager(
         val snap = _routeStatus.value
         VoiceDiagnosticsLog.info(
             "Audio",
-            "Capture active (${snap.audioSourceLabel}, route=${snap.routeLabel}, AEC=${snap.aecEnabled}, NS=${snap.nsEnabled}, AGC=${snap.agcEnabled}, softEcho=${snap.softwareEchoDuckingActive})"
+            "Capture active (${snap.audioSourceLabel}, route=${snap.routeLabel}, commMode=$commModeActive, AEC=${snap.aecEnabled}, NS=${snap.nsEnabled}, AGC=${snap.agcEnabled}, softEcho=${snap.softwareEchoDuckingActive})"
         )
         return true
     }
@@ -319,6 +418,7 @@ class AudioStreamManager(
     fun flushPlayback() {
         val nextGen = playbackGeneration.incrementAndGet()
         lastPlaybackAmplitude = 0f
+        estimatedPlaybackEndMs.set(0L)
         val ch = playbackChannel
         if (ch != null) {
             while (ch.tryReceive().isSuccess) {
@@ -401,6 +501,25 @@ class AudioStreamManager(
         return recorder
     }
 
+    private fun startRecorderVerified(recorder: AudioRecord): Boolean {
+        runCatching { recorder.startRecording() }
+        return runCatching { recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING }.getOrDefault(false)
+    }
+
+    private fun applyAudioModeForSource(source: Int) {
+        val wantComm = shouldUseCommunicationMode(source)
+        runCatching {
+            if (wantComm) {
+                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                commModeActive = true
+            } else {
+                // Release VoIP/telecom mode on fallback sources so OEM routing never mutes capture.
+                audioManager.mode = AudioManager.MODE_NORMAL
+                commModeActive = false
+            }
+        }
+    }
+
     private suspend fun recreateRecorder(source: Int): AudioRecord? {
         releaseEffects()
         runCatching {
@@ -408,11 +527,16 @@ class AudioStreamManager(
             audioRecord?.release()
         }
         audioRecord = null
-        delay(250L)
+        delay(200L)
         val fresh = createInitializedRecorder(source) ?: return null
         attachAudioEffects(fresh.audioSessionId)
         audioRecord = fresh
-        runCatching { fresh.startRecording() }
+        if (!startRecorderVerified(fresh)) {
+            releaseEffects()
+            runCatching { fresh.release() }
+            audioRecord = null
+            return null
+        }
         updateRouteSnapshot()
         return fresh
     }
@@ -533,6 +657,7 @@ class AudioStreamManager(
             else -> "Speakerphone"
         }
         val aecOn = echoCanceler?.enabled == true
+        val draining = isPlaybackDrainActive()
         _routeStatus.value = AudioRouteStatus(
             capturing = running.get(),
             routeLabel = label,
@@ -543,6 +668,9 @@ class AudioStreamManager(
             nsEnabled = noiseSuppressor?.enabled == true,
             agcEnabled = gainControl?.enabled == true,
             softwareEchoDuckingActive = running.get() && !aecOn,
+            framesSent = framesSentCounter.get(),
+            zeroSignalWarning = zeroSignalWarningActive,
+            playbackDrainActive = draining,
             lastError = null
         )
     }
@@ -623,11 +751,17 @@ class AudioStreamManager(
         const val MIC_SAMPLE_RATE = 16_000
         const val PLAY_SAMPLE_RATE = 24_000
         const val CHUNK_SAMPLES = 320 // 20 ms @ 16 kHz for ultra-low Live latency
-        const val ECHO_TAIL_MS = 280L
+        const val ECHO_TAIL_MS = 380L
         const val ECHO_DUCK_FACTOR = 0.16f
         private const val PLAYBACK_QUEUE_CAPACITY = 48
-        private const val MAX_CONSECUTIVE_READ_ERRORS = 8
+        private const val MAX_CONSECUTIVE_READ_ERRORS = 10
         private const val READ_ERROR_BACKOFF_MS = 45L
+        private const val STARTUP_ZERO_READ_GRACE_COUNT = 5
+        private const val STARTUP_GRACE_DELAY_MS = 30L
+        private const val FLATLINE_RMS_EPSILON = 0.00001f
+        private const val FLATLINE_ZERO_FRAME_LIMIT = 90 // ~1.8s @ 20ms chunks
+        private const val BYTES_PER_MS_24K = 48L // 24 kHz mono PCM16
+        private const val PLAYBACK_DRAIN_PAD_MS = 120L
         private val EMPTY_BYTES = ByteArray(0)
 
         internal val AUDIO_SOURCE_ORDER = listOf(
@@ -644,6 +778,15 @@ class AudioStreamManager(
                 null
             }
         }
+
+        internal fun shouldUseCommunicationMode(source: Int): Boolean =
+            source == MediaRecorder.AudioSource.VOICE_COMMUNICATION
+
+        internal fun isFlatlineZero(
+            rms: Float,
+            consecutiveZeroFrames: Int,
+            thresholdFrames: Int = FLATLINE_ZERO_FRAME_LIMIT
+        ): Boolean = rms <= FLATLINE_RMS_EPSILON && consecutiveZeroFrames >= thresholdFrames
 
         internal fun audioSourceLabel(source: Int): String = when (source) {
             MediaRecorder.AudioSource.VOICE_COMMUNICATION -> "VOICE_COMM"

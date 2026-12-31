@@ -3,6 +3,8 @@ package com.lyra.ai.ui.screens.settings
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,6 +36,7 @@ import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -85,6 +88,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.lyra.ai.core.config.FeatureFlags
@@ -133,6 +137,15 @@ fun VoiceEngineScreen(
         mutableFloatStateOf(state.prefs.speakingSpeed)
     }
     var showDiagnostics by remember { mutableStateOf(false) }
+    var logsCopiedHint by remember { mutableStateOf(false) }
+    var previewBlockedNote by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(logsCopiedHint) {
+        if (logsCopiedHint) {
+            delay(2_000L)
+            logsCopiedHint = false
+        }
+    }
 
     val liveSnapshot by LyraLiveService.snapshot.collectAsStateWithLifecycle()
     val diagnosticsEntries by VoiceDiagnosticsLog.entries.collectAsStateWithLifecycle()
@@ -233,6 +246,22 @@ fun VoiceEngineScreen(
                         tone = if (hasMicPermission) BadgeTone.OK else BadgeTone.ERROR
                     )
                     StatusBadgeChip(
+                        label = "Source: ${liveSnapshot.audioSourceLabel}",
+                        tone = when {
+                            liveSnapshot.zeroSignalWarning -> BadgeTone.ERROR
+                            liveSnapshot.audioSourceLabel != "Idle" && liveSnapshot.audioSourceLabel != "Stopped" -> BadgeTone.OK
+                            else -> BadgeTone.WARN
+                        }
+                    )
+                    StatusBadgeChip(
+                        label = if (liveSnapshot.zeroSignalWarning) "Mic flatline!" else "Frames: ${liveSnapshot.framesSent}",
+                        tone = when {
+                            liveSnapshot.zeroSignalWarning -> BadgeTone.ERROR
+                            liveSnapshot.framesSent > 0L -> BadgeTone.OK
+                            else -> BadgeTone.WARN
+                        }
+                    )
+                    StatusBadgeChip(
                         label = "Route: ${liveSnapshot.audioRouteLabel}",
                         tone = when {
                             liveSnapshot.isBluetoothActive || liveSnapshot.audioRouteLabel != "Stopped" -> BadgeTone.OK
@@ -265,6 +294,78 @@ fun VoiceEngineScreen(
                             else -> BadgeTone.WARN
                         }
                     )
+                }
+                val isLiveRunningNow = liveSnapshot.isServiceRunning &&
+                    liveSnapshot.state in setOf(
+                        LiveVoiceState.CONNECTING,
+                        LiveVoiceState.LISTENING,
+                        LiveVoiceState.THINKING,
+                        LiveVoiceState.SPEAKING
+                    )
+                AnimatedVisibility(visible = isLiveRunningNow) {
+                    val smoothAmp by animateFloatAsState(
+                        targetValue = liveSnapshot.amplitude.coerceIn(0f, 1f),
+                        animationSpec = spring(dampingRatio = 0.7f, stiffness = 260f),
+                        label = "voice_engine_mic_meter"
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(
+                                if (liveSnapshot.zeroSignalWarning) palette.error.copy(alpha = 0.14f)
+                                else palette.cardSurface
+                            )
+                            .border(
+                                1.dp,
+                                if (liveSnapshot.zeroSignalWarning) palette.error.copy(alpha = 0.55f)
+                                else palette.outline.copy(alpha = 0.35f),
+                                RoundedCornerShape(14.dp)
+                            )
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = when {
+                                    liveSnapshot.zeroSignalWarning -> "Mic silent detected — auto-switching source..."
+                                    liveSnapshot.state == LiveVoiceState.SPEAKING -> "LYRA audio output"
+                                    liveSnapshot.state == LiveVoiceState.LISTENING -> "Live mic input (${liveSnapshot.audioSourceLabel})"
+                                    else -> "Live ${liveSnapshot.state.label}"
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = if (liveSnapshot.zeroSignalWarning) palette.error else palette.textPrimary
+                            )
+                            Text(
+                                text = "${(smoothAmp * 100).roundToInt()}%",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = if (liveSnapshot.zeroSignalWarning) palette.error else palette.cyanGlow
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(palette.iconTile)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(fraction = smoothAmp.coerceAtLeast(0.03f))
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(
+                                        if (liveSnapshot.zeroSignalWarning) Brush.horizontalGradient(listOf(palette.error, palette.error))
+                                        else Brush.horizontalGradient(listOf(palette.accentStart, palette.accentEnd))
+                                    )
+                            )
+                        }
+                    }
                 }
                 if (!hasMicPermission || liveSnapshot.state == LiveVoiceState.ERROR) {
                     Spacer(modifier = Modifier.height(8.dp))
@@ -339,10 +440,10 @@ fun VoiceEngineScreen(
                         }
                         SelectableRow(
                             title = preset.title,
-                            subtitle = "${preset.subtitle} · ${when (preset) {
-                                VoicePreset.SWIFT -> "Smart style · Fast"
-                                VoicePreset.SOUL -> "Soft style · Balanced"
-                                VoicePreset.MIND -> "Smart style · Reasoning"
+                            subtitle = "${preset.subtitle} · ${preset.shortModelLabel} · ${when (preset) {
+                                VoicePreset.SWIFT -> "Fast"
+                                VoicePreset.SOUL -> "Balanced"
+                                VoicePreset.MIND -> "Reasoning"
                             }}",
                             icon = icon,
                             badgeText = preset.badge,
@@ -365,149 +466,82 @@ fun VoiceEngineScreen(
                 )
             }
 
-            // Fast Live Voice & Unified Brain Card (Sherpa removed)
-            item { SectionHeader("FAST LIVE VOICE & UNIFIED BRAIN") }
+            // Compact Live Model Picker linked to Swift / Soul / Mind preset
             item {
+                val effectiveModel = state.prefs.effectiveLiveModelId()
+                val isOverride = state.prefs.liveModelManualOverride
+                val connectedModel = liveSnapshot.activeModelId.takeIf { it.isNotBlank() }
                 NeumorphicCard(modifier = Modifier.fillMaxWidth(), contentPadding = 16.dp) {
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Outlined.Hearing, contentDescription = null, tint = palette.accentEnd, modifier = Modifier.size(20.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Pause after I speak", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Outlined.RecordVoiceOver, contentDescription = null, tint = palette.accentEnd, modifier = Modifier.size(20.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column {
+                                    Text("Live voice model", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                                    Text(
+                                        text = if (isOverride) "Manual override active"
+                                        else "Auto (from ${state.prefs.voicePreset.title})",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = if (isOverride) palette.yellowBadge else palette.success
+                                    )
+                                }
+                            }
+                            if (isOverride) {
+                                StatusBadgeChip(label = "Manual", tone = BadgeTone.WARN)
+                            } else {
+                                StatusBadgeChip(label = "Auto", tone = BadgeTone.OK)
+                            }
                         }
+
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            PauseAfterSpeak.entries.forEach { pause ->
-                                val selected = state.prefs.pauseAfterSpeak == pause
-                                Box(
-                                    modifier = Modifier
-                                        .height(48.dp)
-                                        .clip(RoundedCornerShape(50))
-                                        .background(
-                                            if (selected) Brush.horizontalGradient(listOf(palette.accentStart, palette.accentEnd))
-                                            else Brush.horizontalGradient(listOf(palette.iconTile, palette.iconTile))
-                                        )
-                                        .border(
-                                            1.dp,
-                                            if (selected) Color.Transparent else palette.outline.copy(alpha = 0.45f),
-                                            RoundedCornerShape(50)
-                                        )
-                                        .clickable(role = Role.RadioButton) { viewModel.setPauseAfterSpeak(pause) }
-                                        .padding(horizontal = 14.dp)
-                                        .testTag("pause_${pause.name.lowercase()}"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = pause.label,
-                                        color = if (selected) Color.White else palette.textPrimary,
-                                        style = MaterialTheme.typography.labelLarge
-                                    )
-                                }
-                            }
-                        }
-
-                        // Unified Brain & Fast Connect status (replaces Sherpa-ONNX)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(palette.success.copy(alpha = 0.14f))
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CheckCircle,
-                                contentDescription = null,
-                                tint = palette.success,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Single Brain · ${state.unifiedBrainChannel}",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = palette.textPrimary
-                                )
-                                Text(
-                                    text = buildString {
-                                        append("Sherpa removed — zero ONNX/download bloat. Chat aur Gemini Live ek hi memory, prompt aur tools share karte hain.")
-                                        if (state.lastLiveRttMs > 0L) append(" Last connect: ${state.lastLiveRttMs}ms.")
-                                    },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = palette.textSecondary
-                                )
-                            }
-                        }
-
-                        if (state.prefs.pauseAfterSpeak == PauseAfterSpeak.OFF || state.prefs.manualMicMode) {
-                            Row(
+                            // Reset chip: follow current preset recommendation
+                            Column(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(palette.accentStart.copy(alpha = 0.14f))
-                                    .padding(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                    .height(52.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(
+                                        if (!isOverride) palette.success.copy(alpha = 0.22f)
+                                        else palette.iconTile
+                                    )
+                                    .border(
+                                        width = if (!isOverride) 1.5.dp else 1.dp,
+                                        color = if (!isOverride) palette.success else palette.outline.copy(alpha = 0.45f),
+                                        shape = RoundedCornerShape(16.dp)
+                                    )
+                                    .clickable(role = Role.RadioButton) { viewModel.usePresetAutoLiveModel() }
+                                    .padding(horizontal = 14.dp)
+                                    .testTag("live_model_preset_auto_chip"),
+                                verticalArrangement = Arrangement.Center
                             ) {
                                 Text(
-                                    text = "Manual turn active (activityStart/End)",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = palette.textPrimary,
-                                    modifier = Modifier.weight(1f)
+                                    text = "Auto (${state.prefs.voicePreset.title.removePrefix("LYRA ")})",
+                                    color = if (!isOverride) palette.success else palette.textPrimary,
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.ExtraBold),
+                                    maxLines = 1
                                 )
-                                if (liveSnapshot.state in setOf(LiveVoiceState.LISTENING, LiveVoiceState.SPEAKING)) {
-                                    OutlinedNeumorphicButton(
-                                        text = if (liveSnapshot.pttActive) "End Turn" else "Speak",
-                                        onClick = {
-                                            LyraLiveService.sendAction(
-                                                context,
-                                                if (liveSnapshot.pttActive) LyraLiveService.ACTION_PTT_END else LyraLiveService.ACTION_PTT_START
-                                            )
-                                        },
-                                        testTag = "ptt_turn_button"
-                                    )
-                                }
+                                Text(
+                                    text = state.prefs.voicePreset.shortModelLabel,
+                                    color = palette.textSecondary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1
+                                )
                             }
-                        }
 
-                    }
-                }
-            }
-
-            item {
-                ToggleRow(
-                    title = "Manual mic / Push-to-Talk mode",
-                    subtitle = "Silence ke bajay button se turn start/end bhejo",
-                    checked = state.prefs.manualMicMode,
-                    onCheckedChange = viewModel::setManualMicMode,
-                    icon = Icons.Rounded.Mic,
-                    testTag = "manual_mic_mode_toggle"
-                )
-            }
-
-            // Voice Card (Phase 2)
-            item { SectionHeader("VOICE & STYLE") }
-            item {
-                NeumorphicCard(modifier = Modifier.fillMaxWidth(), contentPadding = 16.dp) {
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Outlined.RecordVoiceOver, contentDescription = null, tint = palette.accentEnd, modifier = Modifier.size(20.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Live voice model (auto-fallback enabled)", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-                        }
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
                             GeminiLiveClient.LIVE_VOICE_MODELS.forEachIndexed { idx, opt ->
-                                val selected = state.prefs.liveVoiceModelId.equals(opt.id, ignoreCase = true)
+                                val selected = isOverride && effectiveModel.equals(opt.id, ignoreCase = true)
                                 val chipColor = when (idx % 5) {
                                     0 -> palette.accentMint
                                     1 -> palette.accentPurple
@@ -517,6 +551,7 @@ fun VoiceEngineScreen(
                                 }
                                 Column(
                                     modifier = Modifier
+                                        .height(52.dp)
                                         .clip(RoundedCornerShape(16.dp))
                                         .background(
                                             if (selected) chipColor.copy(alpha = 0.24f)
@@ -528,8 +563,9 @@ fun VoiceEngineScreen(
                                             shape = RoundedCornerShape(16.dp)
                                         )
                                         .clickable(role = Role.RadioButton) { viewModel.setLiveVoiceModelId(opt.id) }
-                                        .padding(horizontal = 14.dp, vertical = 9.dp)
-                                        .testTag("live_model_chip_${opt.id.replace('-', '_')}")
+                                        .padding(horizontal = 14.dp)
+                                        .testTag("live_model_chip_${opt.id.replace('-', '_')}"),
+                                    verticalArrangement = Arrangement.Center
                                 ) {
                                     Text(
                                         text = opt.label,
@@ -577,11 +613,110 @@ fun VoiceEngineScreen(
                         }
 
                         Text(
-                            text = "Active live model: ${state.prefs.liveVoiceModelId}",
+                            text = buildString {
+                                append("Selected: $effectiveModel")
+                                if (connectedModel != null) append(" · Running: $connectedModel")
+                            },
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                             color = palette.cyanGlow
                         )
+                        if (liveSnapshot.fallbackNotice != null) {
+                            Text(
+                                text = liveSnapshot.fallbackNotice.orEmpty(),
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = palette.yellowBadge
+                            )
+                        }
+                    }
+                }
+            }
 
+            // Fast Live Voice & Unified Brain Card (Sherpa removed)
+            item { SectionHeader("FAST LIVE VOICE & UNIFIED BRAIN") }
+            item {
+                NeumorphicCard(modifier = Modifier.fillMaxWidth(), contentPadding = 16.dp) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Outlined.Hearing, contentDescription = null, tint = palette.accentEnd, modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Pause after I speak", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            PauseAfterSpeak.entries.filter { it != PauseAfterSpeak.OFF }.forEach { pause ->
+                                val selected = state.prefs.pauseAfterSpeak == pause
+                                Box(
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(
+                                            if (selected) Brush.horizontalGradient(listOf(palette.accentStart, palette.accentEnd))
+                                            else Brush.horizontalGradient(listOf(palette.iconTile, palette.iconTile))
+                                        )
+                                        .border(
+                                            1.dp,
+                                            if (selected) Color.Transparent else palette.outline.copy(alpha = 0.45f),
+                                            RoundedCornerShape(50)
+                                        )
+                                        .clickable(role = Role.RadioButton) { viewModel.setPauseAfterSpeak(pause) }
+                                        .padding(horizontal = 16.dp)
+                                        .testTag("pause_${pause.name.lowercase()}"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = pause.label,
+                                        color = if (selected) Color.White else palette.textPrimary,
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                }
+                            }
+                        }
+
+                        // Unified Brain & Fast Connect status
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(palette.success.copy(alpha = 0.14f))
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = palette.success,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Single Brain · ${state.unifiedBrainChannel}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = buildString {
+                                        append("Hands-free continuous Live streaming active. Chat aur Gemini Live ek hi memory, prompt aur tools share karte hain.")
+                                        if (state.lastLiveRttMs > 0L) append(" Last connect: ${state.lastLiveRttMs}ms.")
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.textSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Voice Card (Phase 2)
+            item { SectionHeader("VOICE & STYLE") }
+            item {
+                NeumorphicCard(modifier = Modifier.fillMaxWidth(), contentPadding = 16.dp) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("Gemini live voice (12 voices)", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
                         Row(
                             modifier = Modifier
@@ -694,6 +829,11 @@ fun VoiceEngineScreen(
                                     liveNarrationPlayer.stop()
                                     return@OutlinedNeumorphicButton
                                 }
+                                if (LyraLiveService.isLiveConnected()) {
+                                    previewBlockedNote = "Live Voice abhi active hai — preview sunne se pehle Live call End karo."
+                                    return@OutlinedNeumorphicButton
+                                }
+                                previewBlockedNote = null
                                 val sampleLine = when (state.prefs.language) {
                                     LyraLanguage.HINDI -> "नमस्ते! मैं लायरा हूँ, आपकी मदद के लिए तैयार हूँ।"
                                     LyraLanguage.ENGLISH -> "Hi there! I am Lyra, ready to help you."
@@ -704,7 +844,7 @@ fun VoiceEngineScreen(
                                     liveNarrationPlayer.speak(
                                         text = sampleLine,
                                         apiKey = key,
-                                        preferredModelId = state.prefs.liveVoiceModelId,
+                                        preferredModelId = state.prefs.effectiveLiveModelId(),
                                         voiceName = state.prefs.voiceName,
                                         style = state.prefs.voiceStyle,
                                         speakingSpeed = speedSlider,
@@ -716,6 +856,13 @@ fun VoiceEngineScreen(
                             modifier = Modifier.fillMaxWidth(),
                             testTag = "voice_test_tts_button"
                         )
+                        if (previewBlockedNote != null) {
+                            Text(
+                                text = previewBlockedNote.orEmpty(),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.yellowBadge
+                            )
+                        }
                         if (narrationStatus.sourceLabel.isNotBlank() && !narrationStatus.isLoading) {
                             Text(
                                 text = "Voice source: ${narrationStatus.sourceLabel}" +
@@ -1042,12 +1189,41 @@ fun VoiceEngineScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("Voice Engine Diagnostics", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
                                 Text(
-                                    text = "${diagnosticsEntries.size} log events · ${liveSnapshot.audioSourceLabel} · AEC:${if (liveSnapshot.aecEnabled) "ON" else "-"} NS:${if (liveSnapshot.nsEnabled) "ON" else "-"} AGC:${if (liveSnapshot.agcEnabled) "ON" else "-"}${if (liveSnapshot.softwareEchoDuckingActive) " · SoftEcho" else ""}",
+                                    text = buildString {
+                                        append("${diagnosticsEntries.size} logs · ${liveSnapshot.audioSourceLabel} · Frames:${liveSnapshot.framesSent}")
+                                        append(" · AEC:${if (liveSnapshot.aecEnabled) "ON" else "-"} NS:${if (liveSnapshot.nsEnabled) "ON" else "-"} AGC:${if (liveSnapshot.agcEnabled) "ON" else "-"}")
+                                        if (liveSnapshot.softwareEchoDuckingActive) append(" · SoftEcho")
+                                        if (liveSnapshot.fallbackNotice != null) append(" · Fallback")
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = palette.textSecondary
+                                    color = if (liveSnapshot.zeroSignalWarning) palette.error else palette.textSecondary
                                 )
                             }
                             if (diagnosticsEntries.isNotEmpty()) {
+                                IconButton(
+                                    onClick = {
+                                        val report = buildString {
+                                            appendLine("LYRA Voice Diagnostics")
+                                            appendLine("Preset: ${state.prefs.voicePreset.name} · Selected: ${state.prefs.effectiveLiveModelId()} · Running: ${liveSnapshot.activeModelId.ifBlank { "-" }}")
+                                            appendLine("Source: ${liveSnapshot.audioSourceLabel} · Route: ${liveSnapshot.audioRouteLabel} · Frames: ${liveSnapshot.framesSent} · Flatline: ${liveSnapshot.zeroSignalWarning}")
+                                            appendLine("AEC:${liveSnapshot.aecEnabled} NS:${liveSnapshot.nsEnabled} AGC:${liveSnapshot.agcEnabled} SoftEcho:${liveSnapshot.softwareEchoDuckingActive}")
+                                            if (liveSnapshot.fallbackNotice != null) appendLine("Fallback: ${liveSnapshot.fallbackNotice}")
+                                            appendLine("---")
+                                            diagnosticsEntries.takeLast(40).asReversed().forEach { entry ->
+                                                appendLine("[${entry.formattedTime()}] ${entry.component}: ${entry.message}")
+                                            }
+                                        }
+                                        clipboard.setText(AnnotatedString(report))
+                                        logsCopiedHint = true
+                                    },
+                                    modifier = Modifier.testTag("copy_voice_logs_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (logsCopiedHint) Icons.Rounded.CheckCircle else Icons.Rounded.ContentCopy,
+                                        contentDescription = "Copy voice diagnostic logs",
+                                        tint = if (logsCopiedHint) palette.success else palette.textSecondary
+                                    )
+                                }
                                 IconButton(
                                     onClick = viewModel::clearVoiceDiagnostics,
                                     modifier = Modifier.testTag("clear_voice_logs_button")
@@ -1108,7 +1284,7 @@ fun VoiceEngineScreen(
                     items(state.availableModels.size) { index ->
                         val model = state.availableModels[index]
                         val selected = if (state.isLiveModelsDialog) {
-                            model.id.equals(state.prefs.liveVoiceModelId, ignoreCase = true)
+                            model.id.equals(state.prefs.effectiveLiveModelId(), ignoreCase = true)
                         } else {
                             model.id == activeModel
                         }

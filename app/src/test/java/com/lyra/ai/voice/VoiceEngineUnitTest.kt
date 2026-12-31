@@ -170,6 +170,14 @@ class VoiceEngineUnitTest {
         assertFalse("gemini-2.0-flash-live-001" in sorted)
         assertTrue("gemini-2.5-flash-native-audio-preview-12-2025" in sorted)
         assertEquals("gemini-3.1-flash-live-preview", sorted.first())
+
+        val prioritySorted = GeminiLiveClient.sortLiveModels(
+            listOf("gemini-4-live", "gemini-3.1-flash-live-preview", "gemini-3.8-live", "gemini-live-1")
+        )
+        assertEquals(
+            listOf("gemini-live-1", "gemini-3.8-live", "gemini-3.1-flash-live-preview", "gemini-4-live"),
+            prioritySorted
+        )
     }
 
     @Test
@@ -334,12 +342,17 @@ class VoiceEngineUnitTest {
     }
 
     @Test
-    fun `affective unsupported tracker and clearCachedLiveModel work cleanly`() {
+    fun `affective unsupported tracker survives clearCachedLiveModel and resets on clearCapabilityCache`() {
+        GeminiLiveClient.clearCapabilityCache()
         GeminiLiveClient.clearCachedLiveModel()
         assertFalse(GeminiLiveClient.isAffectiveUnsupported("gemini-live-1"))
         GeminiLiveClient.markAffectiveUnsupported("Gemini-Live-1")
         assertTrue(GeminiLiveClient.isAffectiveUnsupported("gemini-live-1"))
+        // Switching/clearing verified model must preserve learned capability rejection
         GeminiLiveClient.clearCachedLiveModel()
+        assertTrue(GeminiLiveClient.isAffectiveUnsupported("gemini-live-1"))
+        // Explicit capability reset clears it
+        GeminiLiveClient.clearCapabilityCache()
         assertFalse(GeminiLiveClient.isAffectiveUnsupported("gemini-live-1"))
     }
 
@@ -476,13 +489,62 @@ class VoiceEngineUnitTest {
     }
 
     @Test
-    fun `tuned VAD unsupported cache tracks models and clears cleanly`() {
+    fun `tuned VAD unsupported cache survives clearCachedLiveModel and clears on clearCapabilityCache`() {
+        GeminiLiveClient.clearCapabilityCache()
         GeminiLiveClient.clearCachedLiveModel()
         assertFalse(GeminiLiveClient.isTunedVadUnsupported("gemini-4-live"))
         GeminiLiveClient.markTunedVadUnsupported("Gemini-4-Live")
         assertTrue(GeminiLiveClient.isTunedVadUnsupported("gemini-4-live"))
+        assertTrue("gemini-4-live" in GeminiLiveClient.getUnsupportedTunedVadModels())
         GeminiLiveClient.clearCachedLiveModel()
+        assertTrue(GeminiLiveClient.isTunedVadUnsupported("gemini-4-live"))
+        GeminiLiveClient.clearCapabilityCache()
         assertFalse(GeminiLiveClient.isTunedVadUnsupported("gemini-4-live"))
+    }
+
+    @Test
+    fun `audio source mode and flatline detector helpers behave accurately`() {
+        val comm = android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        val rec = android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION
+        val mic = android.media.MediaRecorder.AudioSource.MIC
+
+        assertTrue(com.lyra.ai.core.voice.AudioStreamManager.shouldUseCommunicationMode(comm))
+        assertFalse(com.lyra.ai.core.voice.AudioStreamManager.shouldUseCommunicationMode(rec))
+        assertFalse(com.lyra.ai.core.voice.AudioStreamManager.shouldUseCommunicationMode(mic))
+
+        assertFalse(com.lyra.ai.core.voice.AudioStreamManager.isFlatlineZero(rms = 0.0f, consecutiveZeroFrames = 89, thresholdFrames = 90))
+        assertTrue(com.lyra.ai.core.voice.AudioStreamManager.isFlatlineZero(rms = 0.0f, consecutiveZeroFrames = 90, thresholdFrames = 90))
+        assertFalse(com.lyra.ai.core.voice.AudioStreamManager.isFlatlineZero(rms = 0.01f, consecutiveZeroFrames = 120, thresholdFrames = 90))
+    }
+
+    @Test
+    fun `voice presets map to recommended live models and respect manual override`() {
+        assertEquals("gemini-3.1-flash-live-preview", com.lyra.ai.core.data.VoicePreset.SWIFT.recommendedLiveModel)
+        assertEquals("gemini-live-1", com.lyra.ai.core.data.VoicePreset.SOUL.recommendedLiveModel)
+        assertEquals("gemini-3.8-live", com.lyra.ai.core.data.VoicePreset.MIND.recommendedLiveModel)
+
+        val autoPrefs = com.lyra.ai.core.data.UserPrefs(
+            voicePreset = com.lyra.ai.core.data.VoicePreset.SWIFT,
+            liveVoiceModelId = "gemini-4-live",
+            liveModelManualOverride = false
+        )
+        assertEquals("gemini-3.1-flash-live-preview", autoPrefs.effectiveLiveModelId())
+
+        val overridePrefs = autoPrefs.copy(liveModelManualOverride = true)
+        assertEquals("gemini-4-live", overridePrefs.effectiveLiveModelId())
+    }
+
+    @Test
+    fun `buildLiveCandidateModels excludes failed models case-insensitively`() {
+        val candidates = GeminiLiveClient.buildLiveCandidateModels(
+            preferredModelId = "gemini-4-live",
+            discovered = listOf("gemini-live-1", "gemini-3.8-live", "gemini-3.1-flash-live-preview"),
+            cachedWorkingModelId = "gemini-4-live",
+            excludedModels = setOf("GEMINI-4-LIVE", "gemini-3.8-live")
+        )
+        assertFalse(candidates.any { it.equals("gemini-4-live", ignoreCase = true) })
+        assertFalse(candidates.any { it.equals("gemini-3.8-live", ignoreCase = true) })
+        assertEquals("gemini-live-1", candidates.first())
     }
 }
 

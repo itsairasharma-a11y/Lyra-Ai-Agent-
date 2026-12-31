@@ -33,10 +33,38 @@ enum class LyraLanguage(val label: String, val instruction: String) {
     ENGLISH("English", "Reply naturally in warm, clear English.")
 }
 
-enum class VoicePreset(val title: String, val subtitle: String, val badge: String?, val stylePrompt: String) {
-    SWIFT("LYRA Swift", "Sabse tez", null, "Keep answers crisp, helpful, and concise."),
-    SOUL("LYRA Soul", "Asli emotions", "POPULAR", "Be warm, expressive, empathetic, and human-like."),
-    MIND("LYRA Mind", "Tez dimaag", null, "Think step by step, be analytical, thorough, and structured.")
+enum class VoicePreset(
+    val title: String,
+    val subtitle: String,
+    val badge: String?,
+    val stylePrompt: String,
+    val recommendedLiveModel: String,
+    val shortModelLabel: String
+) {
+    SWIFT(
+        title = "LYRA Swift",
+        subtitle = "Sabse tez",
+        badge = null,
+        stylePrompt = "Keep answers crisp, helpful, and concise.",
+        recommendedLiveModel = "gemini-3.1-flash-live-preview",
+        shortModelLabel = "3.1 Flash Live"
+    ),
+    SOUL(
+        title = "LYRA Soul",
+        subtitle = "Asli emotions",
+        badge = "POPULAR",
+        stylePrompt = "Be warm, expressive, empathetic, and human-like.",
+        recommendedLiveModel = "gemini-live-1",
+        shortModelLabel = "Live 1 GA"
+    ),
+    MIND(
+        title = "LYRA Mind",
+        subtitle = "Tez dimaag",
+        badge = null,
+        stylePrompt = "Think step by step, be analytical, thorough, and structured.",
+        recommendedLiveModel = "gemini-3.8-live",
+        shortModelLabel = "3.8 Live"
+    )
 }
 
 enum class PauseAfterSpeak(val label: String, val silenceMs: Long) {
@@ -82,7 +110,8 @@ data class UserPrefs(
     val providerModels: Map<String, String> = emptyMap(),
     val enabledToolCategories: Set<String> = DEFAULT_ENABLED_CATEGORIES,
     val voicePreset: VoicePreset = VoicePreset.SOUL,
-    val liveVoiceModelId: String = GeminiLiveClient.DEFAULT_LIVE_MODEL,
+    val liveVoiceModelId: String = VoicePreset.SOUL.recommendedLiveModel,
+    val liveModelManualOverride: Boolean = false,
     val voiceName: String = "Aoede",
     val voiceStyle: VoiceStylePreset = VoiceStylePreset.SOFT,
     val pauseAfterSpeak: PauseAfterSpeak = PauseAfterSpeak.AUTO,
@@ -115,6 +144,10 @@ data class UserPrefs(
     val lastUsageWeekKey: String = "",
     val lastUpdatedAt: Long = 0L
 ) {
+    fun effectiveLiveModelId(): String =
+        if (liveModelManualOverride && liveVoiceModelId.isNotBlank()) liveVoiceModelId
+        else voicePreset.recommendedLiveModel
+
     fun modelFor(type: LlmProviderType): String {
         if (type == LlmProviderType.GEMINI) {
             val saved = providerModels[type.name]?.takeIf { it.isNotBlank() } ?: selectedModelId
@@ -150,6 +183,12 @@ class PreferencesRepository(private val context: Context) {
             }
         }
 
+        val preset = VoicePreset.entries.firstOrNull { it.name == p[KEY_VOICE_PRESET] } ?: VoicePreset.SOUL
+        val manualOverride = p[KEY_LIVE_MODEL_MANUAL_OVERRIDE] ?: false
+        val savedLiveModel = p[KEY_LIVE_VOICE_MODEL]?.takeIf { it.isNotBlank() } ?: preset.recommendedLiveModel
+        val savedPause = PauseAfterSpeak.entries.firstOrNull { it.name == p[KEY_PAUSE_AFTER_SPEAK] } ?: PauseAfterSpeak.AUTO
+        val migratedPause = if (savedPause == PauseAfterSpeak.OFF) PauseAfterSpeak.AUTO else savedPause
+
         UserPrefs(
             userName = p[KEY_USER_NAME] ?: "",
             language = LyraLanguage.entries.firstOrNull { it.name == p[KEY_LANGUAGE] } ?: LyraLanguage.HINGLISH,
@@ -167,11 +206,12 @@ class PreferencesRepository(private val context: Context) {
             selectedModelId = legacyGeminiModel,
             providerModels = modelsMap,
             enabledToolCategories = p[KEY_ENABLED_TOOL_CATEGORIES] ?: UserPrefs.DEFAULT_ENABLED_CATEGORIES,
-            voicePreset = VoicePreset.entries.firstOrNull { it.name == p[KEY_VOICE_PRESET] } ?: VoicePreset.SOUL,
-            liveVoiceModelId = p[KEY_LIVE_VOICE_MODEL]?.takeIf { it.isNotBlank() } ?: GeminiLiveClient.DEFAULT_LIVE_MODEL,
+            voicePreset = preset,
+            liveVoiceModelId = if (manualOverride) savedLiveModel else preset.recommendedLiveModel,
+            liveModelManualOverride = manualOverride,
             voiceName = p[KEY_VOICE_NAME] ?: "Aoede",
             voiceStyle = VoiceStylePreset.entries.firstOrNull { it.name == p[KEY_VOICE_STYLE] } ?: VoiceStylePreset.SOFT,
-            pauseAfterSpeak = PauseAfterSpeak.entries.firstOrNull { it.name == p[KEY_PAUSE_AFTER_SPEAK] } ?: PauseAfterSpeak.AUTO,
+            pauseAfterSpeak = migratedPause,
             wakeWordSensitivity = p[KEY_WAKE_SENSITIVITY] ?: 0.35f,
             speakingSpeed = (p[KEY_SPEAKING_SPEED] ?: 1.0f).coerceIn(0.7f, 1.4f),
             manualMicMode = p[KEY_MANUAL_MIC_MODE] ?: false,
@@ -269,9 +309,22 @@ class PreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun setVoicePreset(preset: VoicePreset) = editPrefs { it[KEY_VOICE_PRESET] = preset.name }
-    suspend fun setLiveVoiceModelId(modelId: String) = editPrefs {
+    suspend fun setVoicePreset(preset: VoicePreset) = editPrefs {
+        it[KEY_VOICE_PRESET] = preset.name
+        it[KEY_LIVE_VOICE_MODEL] = preset.recommendedLiveModel
+        it[KEY_LIVE_MODEL_MANUAL_OVERRIDE] = false
+    }
+    suspend fun setLiveVoiceModelId(modelId: String, manualOverride: Boolean = true) = editPrefs {
         it[KEY_LIVE_VOICE_MODEL] = modelId.trim().ifBlank { GeminiLiveClient.DEFAULT_LIVE_MODEL }
+        it[KEY_LIVE_MODEL_MANUAL_OVERRIDE] = manualOverride
+    }
+    suspend fun setLiveModelManualOverride(enabled: Boolean) = editPrefs {
+        it[KEY_LIVE_MODEL_MANUAL_OVERRIDE] = enabled
+    }
+    suspend fun usePresetDefaultLiveModel() = editPrefs {
+        val currentPreset = VoicePreset.entries.firstOrNull { entry -> entry.name == it[KEY_VOICE_PRESET] } ?: VoicePreset.SOUL
+        it[KEY_LIVE_VOICE_MODEL] = currentPreset.recommendedLiveModel
+        it[KEY_LIVE_MODEL_MANUAL_OVERRIDE] = false
     }
     suspend fun setVoiceName(name: String) = editPrefs { it[KEY_VOICE_NAME] = name.trim() }
     suspend fun setVoiceStyle(style: VoiceStylePreset) = editPrefs { it[KEY_VOICE_STYLE] = style.name }
@@ -393,6 +446,7 @@ class PreferencesRepository(private val context: Context) {
         private val KEY_ENABLED_TOOL_CATEGORIES = stringSetPreferencesKey("enabled_tool_categories")
         private val KEY_VOICE_PRESET = stringPreferencesKey("voice_preset")
         private val KEY_LIVE_VOICE_MODEL = stringPreferencesKey("live_voice_model_id")
+        private val KEY_LIVE_MODEL_MANUAL_OVERRIDE = booleanPreferencesKey("live_model_manual_override")
         private val KEY_VOICE_NAME = stringPreferencesKey("voice_name")
         private val KEY_VOICE_STYLE = stringPreferencesKey("voice_style")
         private val KEY_PAUSE_AFTER_SPEAK = stringPreferencesKey("pause_after_speak")

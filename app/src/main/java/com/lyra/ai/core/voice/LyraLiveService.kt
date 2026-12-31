@@ -58,7 +58,11 @@ data class LiveServiceSnapshot(
     val agcEnabled: Boolean = false,
     val softwareEchoDuckingActive: Boolean = false,
     val sessionResumable: Boolean = false,
-    val pttActive: Boolean = false
+    val pttActive: Boolean = false,
+    val framesSent: Long = 0L,
+    val zeroSignalWarning: Boolean = false,
+    val playbackDrainActive: Boolean = false,
+    val fallbackNotice: String? = null
 )
 
 /**
@@ -82,12 +86,18 @@ class LyraLiveService : Service() {
     private var lastNotifiedDetail: String? = null
     private var sessionJob: Job? = null
     private var reconnectJob: Job? = null
+    private var sessionHealthJob: Job? = null
+    private var drainClearJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private val lastOverlayUpdateMs = AtomicLong(0L)
     private val transcriptBuffer = StringBuilder()
     private val userTranscriptBuffer = StringBuilder()
     private var shouldResetTranscript = false
     private val reconnectAttempts = AtomicInteger(0)
+    private val excludedModelsThisRun = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val sessionHealthyMarked = AtomicBoolean(false)
+    @Volatile
+    private var lastAttemptedModelId: String? = null
     private var retriedWithoutAffectiveField = false
     private var retriedWithoutTunedVadFields = false
     private var screenReceiverRegistered = false
@@ -158,7 +168,10 @@ class LyraLiveService : Service() {
                         aecEnabled = route.aecEnabled,
                         nsEnabled = route.nsEnabled,
                         agcEnabled = route.agcEnabled,
-                        softwareEchoDuckingActive = route.softwareEchoDuckingActive
+                        softwareEchoDuckingActive = route.softwareEchoDuckingActive,
+                        framesSent = route.framesSent,
+                        zeroSignalWarning = route.zeroSignalWarning,
+                        playbackDrainActive = route.playbackDrainActive
                     )
                 }
             }
@@ -214,11 +227,15 @@ class LyraLiveService : Service() {
                     return START_NOT_STICKY
                 }
                 reconnectAttempts.set(0)
+                excludedModelsThisRun.clear()
+                lastAttemptedModelId = null
                 retriedWithoutAffectiveField = false
                 retriedWithoutTunedVadFields = false
                 val replay = intent.action == ACTION_WAKE
                 sessionJob?.cancel()
                 reconnectJob?.cancel()
+                sessionHealthJob?.cancel()
+                drainClearJob?.cancel()
                 sessionJob = serviceScope.launch {
                     startLiveSession(replayPreRoll = replay, useAffectiveField = true, useTunedVadFields = true)
                 }
@@ -285,10 +302,14 @@ class LyraLiveService : Service() {
                         )
                     ) {
                         reconnectAttempts.set(0)
+                        excludedModelsThisRun.clear()
+                        lastAttemptedModelId = null
                         retriedWithoutAffectiveField = false
                         retriedWithoutTunedVadFields = false
                         sessionJob?.cancel()
                         reconnectJob?.cancel()
+                        sessionHealthJob?.cancel()
+                        drainClearJob?.cancel()
                         sessionJob = serviceScope.launch {
                             startLiveSession(replayPreRoll = false, useAffectiveField = true, useTunedVadFields = true)
                         }
@@ -372,9 +393,10 @@ class LyraLiveService : Service() {
 
         val resolution = liveClient.resolveWorkingLiveModel(
             apiKey = apiKey,
-            preferredModelId = prefs.liveVoiceModelId,
+            preferredModelId = prefs.effectiveLiveModelId(),
             voiceName = prefs.voiceName,
-            affectiveVoice = prefs.affectiveVoice
+            affectiveVoice = prefs.affectiveVoice,
+            excludedModels = excludedModelsThisRun.toSet()
         ).getOrElse { err ->
             releaseWakeLock()
             app.unifiedBrain.onLiveDisconnected()
@@ -382,19 +404,29 @@ class LyraLiveService : Service() {
             updateSnapshot {
                 it.copy(
                     state = LiveVoiceState.ERROR,
+                    fallbackNotice = null,
                     statusDetail = err.message ?: "Live model nahi mila."
                 )
             }
             refreshNotification(force = true)
             return
         }
+        persistDiscoveredUnsupportedCaps()
         val modelId = resolution.modelId
         val apiVersion = resolution.apiVersion
-        if (resolution.switchedFromPreferred) {
+        if (lastAttemptedModelId != modelId) {
+            retriedWithoutAffectiveField = false
+            retriedWithoutTunedVadFields = false
+            lastAttemptedModelId = modelId
+        }
+        val fallbackNoticeText = if (resolution.switchedFromPreferred) {
             VoiceDiagnosticsLog.warn(
                 "Service",
                 "'${resolution.preferredModelId}' unavailable — auto-switched to '$modelId' ($apiVersion)"
             )
+            "Switched to $modelId (auto-fallback)"
+        } else {
+            null
         }
 
         val activeSessionId = app.unifiedBrain.ensureActiveSessionId()
@@ -428,8 +460,9 @@ class LyraLiveService : Service() {
 
         val callbacks = object : LiveSessionCallbacks {
             override fun onConnected(modelId: String) {
-                reconnectAttempts.set(0)
                 wasSendingSpeech.set(false)
+                sessionHealthyMarked.set(false)
+                scheduleSessionHealthReset()
                 val startedAudio = audioManager.start(
                     scope = serviceScope,
                     onMicPcmChunk = { bytes, _, _, amp, isSpeech ->
@@ -487,6 +520,7 @@ class LyraLiveService : Service() {
                         state = LiveVoiceState.LISTENING,
                         activeModelId = modelId,
                         sessionResumable = liveClient.hasResumptionHandle(),
+                        fallbackNotice = fallbackNoticeText,
                         statusDetail = "Sun rahi hoon ($modelId · ${resolution.rttMs}ms · Live)"
                     )
                 }
@@ -497,6 +531,9 @@ class LyraLiveService : Service() {
             }
 
             override fun onAudioChunk24k(pcmBytes: ByteArray) {
+                markSessionHealthy()
+                drainClearJob?.cancel()
+                drainClearJob = null
                 updateSnapshot { it.copy(state = LiveVoiceState.SPEAKING, statusDetail = "LYRA bol rahi hai...") }
                 refreshNotification()
                 audioManager.playPcm24k(pcmBytes) { amp ->
@@ -506,6 +543,7 @@ class LyraLiveService : Service() {
             }
 
             override fun onTranscript(text: String) {
+                markSessionHealthy()
                 synchronized(transcriptBuffer) {
                     if (shouldResetTranscript) {
                         transcriptBuffer.setLength(0)
@@ -522,6 +560,7 @@ class LyraLiveService : Service() {
             }
 
             override fun onUserTranscript(text: String) {
+                markSessionHealthy()
                 synchronized(userTranscriptBuffer) {
                     if (userTranscriptBuffer.length > 220) userTranscriptBuffer.setLength(0)
                     if (userTranscriptBuffer.isNotEmpty() && !userTranscriptBuffer.endsWith(" ") && !text.startsWith(" ")) {
@@ -541,6 +580,8 @@ class LyraLiveService : Service() {
             }
 
             override fun onInterrupted() {
+                drainClearJob?.cancel()
+                drainClearJob = null
                 audioManager.flushPlayback()
                 shouldResetTranscript = true
                 updateSnapshot { it.copy(state = LiveVoiceState.LISTENING, statusDetail = "Barge-in — sun rahi hoon...") }
@@ -550,14 +591,16 @@ class LyraLiveService : Service() {
 
             override fun onTurnComplete() {
                 shouldResetTranscript = true
-                // Persist both finalized voice transcripts into the SAME shared Chat session
+                // Persist both finalized voice transcripts into the SAME shared Chat session and clear buffers
                 val userSpoken = synchronized(userTranscriptBuffer) {
                     val s = userTranscriptBuffer.toString().trim()
                     userTranscriptBuffer.setLength(0)
                     s
                 }
                 val modelSpoken = synchronized(transcriptBuffer) {
-                    transcriptBuffer.toString().trim()
+                    val s = transcriptBuffer.toString().trim()
+                    transcriptBuffer.setLength(0)
+                    s
                 }
                 if (userSpoken.isNotEmpty() || modelSpoken.isNotEmpty()) {
                     serviceScope.launch {
@@ -567,9 +610,25 @@ class LyraLiveService : Service() {
                     app.unifiedBrain.clearLivePartials()
                 }
                 if (_snapshot.value.state == LiveVoiceState.SPEAKING) {
-                    updateSnapshot { it.copy(state = LiveVoiceState.LISTENING, amplitude = 0f, statusDetail = "Sun rahi hoon...") }
-                    updateOverlayThrottled(LiveVoiceState.LISTENING, 0.15f, force = true)
-                    refreshNotification()
+                    if (!audioManager.isPlaybackDrainActive()) {
+                        updateSnapshot { it.copy(state = LiveVoiceState.LISTENING, amplitude = 0f, statusDetail = "Sun rahi hoon...") }
+                        updateOverlayThrottled(LiveVoiceState.LISTENING, 0.15f, force = true)
+                        refreshNotification()
+                    } else {
+                        drainClearJob?.cancel()
+                        drainClearJob = serviceScope.launch {
+                            var waited = 0L
+                            while (audioManager.isPlaybackDrainActive() && waited < 2_500L) {
+                                delay(120L)
+                                waited += 120L
+                            }
+                            if (!intentionalSleepOrStop && _snapshot.value.state == LiveVoiceState.SPEAKING) {
+                                updateSnapshot { it.copy(state = LiveVoiceState.LISTENING, amplitude = 0f, statusDetail = "Sun rahi hoon...") }
+                                updateOverlayThrottled(LiveVoiceState.LISTENING, 0.15f, force = true)
+                                refreshNotification()
+                            }
+                        }
+                    }
                 }
             }
 
@@ -621,6 +680,32 @@ class LyraLiveService : Service() {
 
                 if (closeCode == 1007 || closeCode == 1008) {
                     liveClient.clearResumptionHandle()
+                }
+
+                // Forward-only model rotation when 1007 persists after stripping affective & tuned VAD flags
+                if (closeCode == 1007 && excludedModelsThisRun.size < MAX_MODEL_ROTATIONS) {
+                    excludedModelsThisRun.add(modelId.trim().lowercase())
+                    sessionHealthJob?.cancel()
+                    VoiceDiagnosticsLog.warn(
+                        "Service",
+                        "Model '$modelId' still rejected with 1007 — rotating forward (${excludedModelsThisRun.size}/$MAX_MODEL_ROTATIONS)"
+                    )
+                    updateSnapshot {
+                        it.copy(
+                            state = LiveVoiceState.CONNECTING,
+                            fallbackNotice = "Switching from $modelId to next stable model...",
+                            statusDetail = "Stable Live model par switch ho rahi hoon..."
+                        )
+                    }
+                    refreshNotification(force = true)
+                    serviceScope.launch {
+                        startLiveSession(
+                            replayPreRoll = false,
+                            useAffectiveField = true,
+                            useTunedVadFields = true
+                        )
+                    }
+                    return
                 }
 
                 // Auto-reconnect on server goAway rotation or transient drops using sessionResumption handle
@@ -694,6 +779,27 @@ class LyraLiveService : Service() {
         }
     }
 
+    private fun scheduleSessionHealthReset() {
+        sessionHealthJob?.cancel()
+        sessionHealthJob = serviceScope.launch {
+            delay(SESSION_HEALTH_STABLE_MS)
+            val st = _snapshot.value.state
+            if (!intentionalSleepOrStop &&
+                st in setOf(LiveVoiceState.LISTENING, LiveVoiceState.THINKING, LiveVoiceState.SPEAKING)
+            ) {
+                markSessionHealthy()
+            }
+        }
+    }
+
+    private fun markSessionHealthy() {
+        if (sessionHealthyMarked.compareAndSet(false, true)) {
+            reconnectAttempts.set(0)
+            excludedModelsThisRun.clear()
+            VoiceDiagnosticsLog.info("Service", "Session healthy — reconnect & fallback counters reset")
+        }
+    }
+
     private fun enterSleepMode(reason: String) {
         intentionalSleepOrStop = true
         pttTalking = false
@@ -701,6 +807,10 @@ class LyraLiveService : Service() {
         sessionJob = null
         reconnectJob?.cancel()
         reconnectJob = null
+        sessionHealthJob?.cancel()
+        sessionHealthJob = null
+        drainClearJob?.cancel()
+        drainClearJob = null
         activeLiveClient = null
         liveClient.disconnect("Sleep")
         releaseWakeLock()
@@ -714,6 +824,7 @@ class LyraLiveService : Service() {
                 state = LiveVoiceState.SLEEPING,
                 amplitude = 0f,
                 pttActive = false,
+                fallbackNotice = null,
                 statusDetail = reason
             )
         }
@@ -727,6 +838,12 @@ class LyraLiveService : Service() {
         sessionJob = null
         reconnectJob?.cancel()
         reconnectJob = null
+        sessionHealthJob?.cancel()
+        sessionHealthJob = null
+        drainClearJob?.cancel()
+        drainClearJob = null
+        excludedModelsThisRun.clear()
+        lastAttemptedModelId = null
         activeLiveClient = null
         liveClient.clearResumptionHandle()
         liveClient.disconnect("Stopped by user")
@@ -772,6 +889,20 @@ class LyraLiveService : Service() {
             val updated = sp.getStringSet(KEY_UNSUPPORTED_TUNED_VAD, emptySet()).orEmpty().toMutableSet()
             updated.add(modelId.trim().lowercase())
             sp.edit().putStringSet(KEY_UNSUPPORTED_TUNED_VAD, updated).apply()
+        }
+    }
+
+    private fun persistDiscoveredUnsupportedCaps() {
+        runCatching {
+            val sp = getSharedPreferences(CAPS_PREFS_NAME, Context.MODE_PRIVATE)
+            val aff = sp.getStringSet(KEY_UNSUPPORTED_AFFECTIVE, emptySet()).orEmpty().toMutableSet()
+            aff.addAll(GeminiLiveClient.getUnsupportedAffectiveModels())
+            val vad = sp.getStringSet(KEY_UNSUPPORTED_TUNED_VAD, emptySet()).orEmpty().toMutableSet()
+            vad.addAll(GeminiLiveClient.getUnsupportedTunedVadModels())
+            sp.edit()
+                .putStringSet(KEY_UNSUPPORTED_AFFECTIVE, aff)
+                .putStringSet(KEY_UNSUPPORTED_TUNED_VAD, vad)
+                .apply()
         }
     }
 
@@ -930,6 +1061,8 @@ class LyraLiveService : Service() {
         private const val OVERLAY_THROTTLE_MS = 60L
         private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L
         private const val MAX_RECONNECT_ATTEMPTS = 4
+        private const val MAX_MODEL_ROTATIONS = 4
+        private const val SESSION_HEALTH_STABLE_MS = 3_000L
 
         private const val CAPS_PREFS_NAME = "lyra_live_caps"
         private const val KEY_UNSUPPORTED_AFFECTIVE = "unsupported_affective_models"

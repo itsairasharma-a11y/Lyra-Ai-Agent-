@@ -178,7 +178,8 @@ class GeminiLiveClient(
         apiKey: String,
         preferredModelId: String = DEFAULT_LIVE_MODEL,
         voiceName: String = "Aoede",
-        affectiveVoice: Boolean = true
+        affectiveVoice: Boolean = true,
+        excludedModels: Set<String> = emptySet()
     ): Result<LiveModelResolution> = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
@@ -192,10 +193,13 @@ class GeminiLiveClient(
             listOf(API_V1_BETA, API_V1_ALPHA)
         }
 
+        val excludedLower = excludedModels.map { it.trim().lowercase() }.toSet()
+
         // Fast path: if we already have a verified working model (matching preference or AUTO mode),
         // probe it directly over WebSocket first and skip the slow REST models.list round-trip.
         val cached = lastVerifiedModelId
         if (!cached.isNullOrBlank() &&
+            cached.lowercase() !in excludedLower &&
             (cleanPref.isBlank() || cleanPref.equals(AUTO_LIVE_MODEL, ignoreCase = true) || cleanPref.equals(cached, ignoreCase = true))
         ) {
             for (apiVersion in preferredVersions) {
@@ -251,7 +255,8 @@ class GeminiLiveClient(
         val candidates = buildLiveCandidateModels(
             preferredModelId = cleanPref,
             discovered = discovered,
-            cachedWorkingModelId = cached
+            cachedWorkingModelId = cached,
+            excludedModels = excludedLower
         ).take(MAX_WS_PROBE_CANDIDATES)
 
         val attemptErrors = mutableListOf<String>()
@@ -355,6 +360,51 @@ class GeminiLiveClient(
         affectiveVoice: Boolean,
         timeoutMs: Long
     ): Result<Long> {
+        var useAffectiveField = affectiveVoice && !isAffectiveUnsupported(modelId)
+        var useTunedVad = !isTunedVadUnsupported(modelId)
+        var lastFailure: Result<Long> = Result.failure(IllegalStateException("Probe failed ($modelId @ $apiVersion)"))
+
+        repeat(3) {
+            val attempt = probeSingleAttempt(
+                cleanKey = cleanKey,
+                modelId = modelId,
+                apiVersion = apiVersion,
+                voiceName = voiceName,
+                affectiveVoice = affectiveVoice,
+                includeAffectiveField = useAffectiveField,
+                includeTunedVadFields = useTunedVad,
+                timeoutMs = timeoutMs
+            )
+            if (attempt.isSuccess) return attempt
+            lastFailure = attempt
+            val msg = attempt.exceptionOrNull()?.message.orEmpty().lowercase()
+            val looksAffectiveReject = msg.contains("emotion") || msg.contains("affective")
+            val looksVadReject = msg.contains("sensitivity") || msg.contains("prefixpadding") || msg.contains("vad")
+            when {
+                useAffectiveField && (looksAffectiveReject || msg.contains("invalid") || msg.contains("reject")) -> {
+                    markAffectiveUnsupported(modelId)
+                    useAffectiveField = false
+                }
+                useTunedVad && (looksVadReject || msg.contains("invalid") || msg.contains("reject")) -> {
+                    markTunedVadUnsupported(modelId)
+                    useTunedVad = false
+                }
+                else -> return attempt
+            }
+        }
+        return lastFailure
+    }
+
+    private suspend fun probeSingleAttempt(
+        cleanKey: String,
+        modelId: String,
+        apiVersion: String,
+        voiceName: String,
+        affectiveVoice: Boolean,
+        includeAffectiveField: Boolean,
+        includeTunedVadFields: Boolean,
+        timeoutMs: Long
+    ): Result<Long> {
         val startMs = System.currentTimeMillis()
         val outcome = CompletableDeferred<Result<Long>>()
         val request = Request.Builder()
@@ -370,7 +420,8 @@ class GeminiLiveClient(
                     pauseAfterSpeak = PauseAfterSpeak.AUTO,
                     systemInstruction = "Health check session.",
                     affectiveVoice = affectiveVoice,
-                    includeAffectiveField = false,
+                    includeAffectiveField = includeAffectiveField,
+                    includeTunedVadFields = includeTunedVadFields,
                     resumptionHandle = null
                 )
                 runCatching { webSocket.send(setup.toString()) }
@@ -727,6 +778,7 @@ class GeminiLiveClient(
             "Connecting $modelId ($apiVersion, voice=$voiceName, affectiveField=$includeAffectiveField, tonePrompt=$affectiveVoice, tunedVad=$includeTunedVadFields, resume=${handle != null})"
         )
 
+        val terminalFired = AtomicBoolean(false)
         val createdWs = okHttpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
                 if (ws !== webSocket) return
@@ -743,20 +795,22 @@ class GeminiLiveClient(
                 )
                 val sent = runCatching { ws.send(setupMsg.toString()) }.getOrDefault(false)
                 if (!sent) {
-                    callbacks.onDisconnected("Setup message bhej nahi paaye.", 0)
+                    if (terminalFired.compareAndSet(false, true)) {
+                        callbacks.onDisconnected("Setup message bhej nahi paaye.", 0)
+                    }
                     return
                 }
-                startSetupWatchdog(scope, ws, modelId, callbacks)
+                startSetupWatchdog(scope, ws, modelId, terminalFired, callbacks)
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
-                if (ws !== webSocket) return
-                handleServerMessage(scope, ws, text, modelId, toolHandler, callbacks)
+                if (ws !== webSocket || terminalFired.get()) return
+                handleServerMessage(scope, ws, text, modelId, toolHandler, terminalFired, callbacks)
             }
 
             override fun onMessage(ws: WebSocket, bytes: ByteString) {
-                if (ws !== webSocket) return
-                handleServerMessage(scope, ws, bytes.utf8(), modelId, toolHandler, callbacks)
+                if (ws !== webSocket || terminalFired.get()) return
+                handleServerMessage(scope, ws, bytes.utf8(), modelId, toolHandler, terminalFired, callbacks)
             }
 
             override fun onClosing(ws: WebSocket, code: Int, reason: String) {
@@ -767,21 +821,25 @@ class GeminiLiveClient(
                 stopIdleWatchdog()
                 if (code == 1007 || code == 1008) clearResumptionHandle()
                 runCatching { ws.close(1000, null) }
-                val friendly = friendlyCloseReason(code, reason)
-                VoiceDiagnosticsLog.warn("GeminiLive", "Closing ($code): $friendly")
-                callbacks.onDisconnected(friendly, code)
+                if (terminalFired.compareAndSet(false, true)) {
+                    val friendly = friendlyCloseReason(code, reason)
+                    VoiceDiagnosticsLog.warn("GeminiLive", "Closing ($code): $friendly")
+                    callbacks.onDisconnected(friendly, code)
+                }
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 if (ws !== webSocket) return
                 webSocket = null
                 setupComplete.set(false)
-                val code = response?.code ?: 0
-                val msg = if (code > 0) friendlyHttpError(code, "") else friendlyThrowableError(t)
                 stopSetupWatchdog()
                 stopIdleWatchdog()
-                VoiceDiagnosticsLog.error("GeminiLive", "Failure ($code): $msg")
-                callbacks.onDisconnected(msg, code)
+                if (terminalFired.compareAndSet(false, true)) {
+                    val code = response?.code ?: 0
+                    val msg = if (code > 0) friendlyHttpError(code, "") else friendlyThrowableError(t)
+                    VoiceDiagnosticsLog.error("GeminiLive", "Failure ($code): $msg")
+                    callbacks.onDisconnected(msg, code)
+                }
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
@@ -791,9 +849,11 @@ class GeminiLiveClient(
                 stopSetupWatchdog()
                 stopIdleWatchdog()
                 if (code == 1007 || code == 1008) clearResumptionHandle()
-                val friendly = friendlyCloseReason(code, reason)
-                if (code != 1000) VoiceDiagnosticsLog.warn("GeminiLive", "Closed ($code): $friendly")
-                callbacks.onDisconnected(friendly, code)
+                if (terminalFired.compareAndSet(false, true)) {
+                    val friendly = friendlyCloseReason(code, reason)
+                    if (code != 1000) VoiceDiagnosticsLog.warn("GeminiLive", "Closed ($code): $friendly")
+                    callbacks.onDisconnected(friendly, code)
+                }
             }
         })
         webSocket = createdWs
@@ -983,12 +1043,13 @@ class GeminiLiveClient(
         scope: CoroutineScope,
         ws: WebSocket,
         modelId: String,
+        terminalFired: AtomicBoolean,
         callbacks: LiveSessionCallbacks
     ) {
         stopSetupWatchdog()
         setupWatchJob = scope.launch(Dispatchers.Default) {
             delay(SETUP_TIMEOUT_MS)
-            if (ws === webSocket && !setupComplete.get()) {
+            if (ws === webSocket && !setupComplete.get() && terminalFired.compareAndSet(false, true)) {
                 disconnect("Setup timeout")
                 callbacks.onDisconnected(
                     "Live session setup time out hua ($modelId). Doosra live model try karo ya network check karo.",
@@ -1040,6 +1101,7 @@ class GeminiLiveClient(
         rawText: String,
         modelId: String,
         toolHandler: LiveToolHandler,
+        terminalFired: AtomicBoolean,
         callbacks: LiveSessionCallbacks
     ) {
         val root = runCatching { JSONObject(rawText) }.getOrNull() ?: return
@@ -1049,7 +1111,9 @@ class GeminiLiveClient(
             val code = errObj.optInt("code", 0)
             val msg = errObj.optString("message", "").ifBlank { "Gemini Live error" }
             disconnect("Server error")
-            callbacks.onDisconnected(if (code > 0) friendlyHttpError(code, rawText) else msg, code)
+            if (terminalFired.compareAndSet(false, true)) {
+                callbacks.onDisconnected(if (code > 0) friendlyHttpError(code, rawText) else msg, code)
+            }
             return
         }
 
@@ -1068,7 +1132,9 @@ class GeminiLiveClient(
 
         if (root.has("goAway")) {
             disconnect("Session rotated by server")
-            callbacks.onDisconnected("Session rotated — auto-reconnecting...", GO_AWAY_CODE)
+            if (terminalFired.compareAndSet(false, true)) {
+                callbacks.onDisconnected("Session rotated — auto-reconnecting...", GO_AWAY_CODE)
+            }
             return
         }
 
@@ -1391,9 +1457,14 @@ class GeminiLiveClient(
         fun isTunedVadUnsupported(modelId: String): Boolean =
             unsupportedTunedVadModels.contains(modelId.trim().lowercase())
 
+        fun getUnsupportedTunedVadModels(): Set<String> = unsupportedTunedVadModels.toSet()
+
         fun clearCachedLiveModel() {
             lastVerifiedModelId = null
             lastVerifiedApiVersion = API_V1_BETA
+        }
+
+        fun clearCapabilityCache() {
             unsupportedAffectiveModels.clear()
             unsupportedTunedVadModels.clear()
         }
@@ -1465,16 +1536,16 @@ class GeminiLiveClient(
         private fun liveModelPriority(id: String): Int {
             val lower = id.lowercase()
             return when {
-                lower == "gemini-4-live" -> 0
-                lower.contains("4-live") -> 1
-                lower == "gemini-live-1" -> 2
-                lower == "gemini-3.8-live" -> 3
-                lower.contains("3.8-live-extended-thinking") -> 4
-                lower.contains("3.8-live") -> 5
+                lower == "gemini-live-1" -> 0
+                lower == "gemini-3.8-live" -> 1
+                lower.contains("3.8-live-extended-thinking") -> 2
+                lower.contains("3.8-live") -> 3
+                lower == "gemini-3.1-flash-live-preview" -> 4
+                lower.contains("3.1-flash-live") || lower.contains("3.1-live") -> 5
                 lower == "gemini-3.5-flash-live" || lower == "gemini-3.5-live" -> 6
                 lower.contains("3.5-flash-live") || lower.contains("3.5-live") -> 7
-                lower == "gemini-3.1-flash-live-preview" -> 8
-                lower.contains("3.1-flash-live") || lower.contains("3.1-live") -> 9
+                lower == "gemini-4-live" -> 8
+                lower.contains("4-live") -> 9
                 lower.contains("3-flash-live") -> 10
                 lower == "gemini-2.5-flash-native-audio-preview-12-2025" -> 11
                 lower == "gemini-2.5-flash-native-audio-latest" -> 12
@@ -1490,8 +1561,10 @@ class GeminiLiveClient(
         internal fun buildLiveCandidateModels(
             preferredModelId: String,
             discovered: List<String>,
-            cachedWorkingModelId: String? = null
+            cachedWorkingModelId: String? = null,
+            excludedModels: Set<String> = emptySet()
         ): List<String> {
+            val excludedLower = excludedModels.map { it.trim().lowercase() }.toSet()
             val cleanPref = preferredModelId.trim().removePrefix("models/")
             val ordered = mutableListOf<String>()
             if (cleanPref.isNotBlank() && !cleanPref.equals(AUTO_LIVE_MODEL, ignoreCase = true)) {
@@ -1504,7 +1577,7 @@ class GeminiLiveClient(
             ordered.addAll(KNOWN_LIVE_FALLBACKS)
             return ordered
                 .map { it.trim().removePrefix("models/") }
-                .filter { it.isNotBlank() }
+                .filter { it.isNotBlank() && it.lowercase() !in excludedLower }
                 .distinctBy { it.lowercase() }
         }
 

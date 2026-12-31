@@ -10,19 +10,19 @@ import kotlin.math.sqrt
  * - Uses a tight hangover window so natural mid-sentence pauses stay active without lagging turn-end.
  */
 class EnergyGate(
-    private var rmsThreshold: Float = 0.014f,
-    private val hangoverMs: Long = 260L
+    private var rmsThreshold: Float = 0.010f,
+    private val hangoverMs: Long = 280L
 ) {
-    private var noiseFloor: Float = 0.008f
+    private var noiseFloor: Float = 0.006f
     private var lastSpeechActiveMs: Long = 0L
 
     fun setThreshold(threshold: Float) {
-        rmsThreshold = threshold.coerceIn(0.005f, 0.25f)
+        rmsThreshold = threshold.coerceIn(0.004f, 0.25f)
     }
 
     fun currentNoiseFloor(): Float = noiseFloor
 
-    fun effectiveThreshold(): Float = max(rmsThreshold, noiseFloor * 2.5f).coerceIn(0.008f, 0.30f)
+    fun effectiveThreshold(): Float = max(rmsThreshold, noiseFloor * 2.4f).coerceIn(0.006f, 0.30f)
 
     fun reset() {
         noiseFloor = 0.008f

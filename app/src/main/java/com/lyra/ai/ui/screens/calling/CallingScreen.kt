@@ -373,31 +373,85 @@ fun CallingScreen(
                     }
                 }
 
-                // Active Live Voice model & voice badge (tap to switch)
-                val shortLiveModel = settingsState.prefs.liveVoiceModelId
+                // Active Live Voice model & voice badge (shows actually connected model + fallback status)
+                val shownModelId = liveSnapshot.activeModelId.ifBlank { settingsState.prefs.effectiveLiveModelId() }
+                val shortLiveModel = shownModelId
                     .removePrefix("gemini-")
                     .replace("-preview", "")
                     .replace("-", " ")
                     .replaceFirstChar { it.uppercase() }
+                val isFallbackActive = liveSnapshot.fallbackNotice != null
                 Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(palette.accentPurple.copy(alpha = if (palette.isDark) 0.2f else 0.12f))
-                        .border(1.dp, palette.accentPurple.copy(alpha = 0.45f), RoundedCornerShape(50))
-                        .clickable(onClick = onOpenVoiceEngine)
-                        .padding(horizontal = 12.dp, vertical = 5.dp)
-                        .testTag("calling_model_badge"),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = "$shortLiveModel · ${settingsState.prefs.voiceName}",
-                        color = palette.cyanGlow,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                (if (isFallbackActive) palette.yellowBadge else palette.accentPurple)
+                                    .copy(alpha = if (palette.isDark) 0.2f else 0.12f)
+                            )
+                            .border(
+                                1.dp,
+                                (if (isFallbackActive) palette.yellowBadge else palette.accentPurple).copy(alpha = 0.5f),
+                                RoundedCornerShape(50)
+                            )
+                            .clickable(onClick = onOpenVoiceEngine)
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                            .testTag("calling_model_badge"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = buildString {
+                                append("$shortLiveModel · ${settingsState.prefs.voiceName}")
+                                if (isFallbackActive) append(" · Fallback")
+                            },
+                            color = if (isFallbackActive) palette.yellowBadge else palette.cyanGlow,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (liveSnapshot.zeroSignalWarning) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(palette.error.copy(alpha = 0.2f))
+                                .border(1.dp, palette.error.copy(alpha = 0.65f), RoundedCornerShape(50))
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                .testTag("calling_mic_flatline_badge"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Mic silent · Switching",
+                                color = palette.error,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
+                    } else if (liveSnapshot.audioSourceLabel != "Idle" && liveSnapshot.audioSourceLabel != "Stopped") {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(palette.cardSurface)
+                                .border(1.dp, palette.outline.copy(alpha = 0.45f), RoundedCornerShape(50))
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                .testTag("calling_audio_source_badge"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = liveSnapshot.audioSourceLabel,
+                                color = palette.textSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
                 }
 
                 // Language chips synced with text & voice

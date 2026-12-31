@@ -116,16 +116,39 @@ class SettingsViewModel(
             VoicePreset.MIND -> VoiceStylePreset.SMART
         }
         prefsRepo.setVoiceStyle(recommendedStyle)
+        GeminiLiveClient.clearCachedLiveModel()
+        local.update {
+            it.copy(
+                statusMessage = "${preset.title} selected — auto model: ${preset.shortModelLabel}",
+                keyTestOk = true,
+                liveWsTestOk = null,
+                liveWsStatus = null
+            )
+        }
         onLiveConfigChanged(true)
     }
     fun setLiveVoiceModelId(modelId: String) = viewModelScope.launch {
         val clean = modelId.trim().removePrefix("models/").ifBlank { GeminiLiveClient.DEFAULT_LIVE_MODEL }
-        prefsRepo.setLiveVoiceModelId(clean)
+        prefsRepo.setLiveVoiceModelId(clean, manualOverride = true)
         GeminiLiveClient.clearCachedLiveModel()
         val label = GeminiLiveClient.LIVE_VOICE_MODELS.firstOrNull { it.id == clean }?.label ?: clean
         local.update {
             it.copy(
-                statusMessage = "Live voice model set: $label",
+                statusMessage = "Manual Live model override: $label",
+                keyTestOk = true,
+                liveWsTestOk = null,
+                liveWsStatus = null
+            )
+        }
+        onLiveConfigChanged(true)
+    }
+    fun usePresetAutoLiveModel() = viewModelScope.launch {
+        val currentPreset = prefsRepo.getSnapshot().voicePreset
+        prefsRepo.usePresetDefaultLiveModel()
+        GeminiLiveClient.clearCachedLiveModel()
+        local.update {
+            it.copy(
+                statusMessage = "Auto model restored from ${currentPreset.title} (${currentPreset.shortModelLabel})",
                 keyTestOk = true,
                 liveWsTestOk = null,
                 liveWsStatus = null
@@ -416,7 +439,7 @@ class SettingsViewModel(
             }
             GeminiLiveClient().testLiveConnection(
                 apiKey = key,
-                preferredModelId = prefs.liveVoiceModelId,
+                preferredModelId = prefs.effectiveLiveModelId(),
                 voiceName = prefs.voiceName,
                 affectiveVoice = prefs.affectiveVoice
             ).fold(
