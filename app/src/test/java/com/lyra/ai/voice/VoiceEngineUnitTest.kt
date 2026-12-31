@@ -375,5 +375,115 @@ class VoiceEngineUnitTest {
         assertFalse(base == diffLang)
         assertFalse(base == diffModel)
     }
+
+    @Test
+    fun `audio source fallback cycles VOICE_COMM to VOICE_REC to MIC then null`() {
+        val comm = android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        val rec = android.media.MediaRecorder.AudioSource.VOICE_RECOGNITION
+        val mic = android.media.MediaRecorder.AudioSource.MIC
+
+        assertEquals(rec, com.lyra.ai.core.voice.AudioStreamManager.nextAudioSourceFallback(comm))
+        assertEquals(mic, com.lyra.ai.core.voice.AudioStreamManager.nextAudioSourceFallback(rec))
+        assertEquals(null, com.lyra.ai.core.voice.AudioStreamManager.nextAudioSourceFallback(mic))
+
+        assertEquals("VOICE_COMM", com.lyra.ai.core.voice.AudioStreamManager.audioSourceLabel(comm))
+        assertEquals("VOICE_REC", com.lyra.ai.core.voice.AudioStreamManager.audioSourceLabel(rec))
+        assertEquals("MIC", com.lyra.ai.core.voice.AudioStreamManager.audioSourceLabel(mic))
+    }
+
+    @Test
+    fun `software echo ducking engages only without hardware AEC during echo tail below barge-in threshold`() {
+        assertFalse(
+            com.lyra.ai.core.voice.AudioStreamManager.shouldDuckForEcho(
+                aecEnabled = true,
+                sinceModelAudioMs = 50L,
+                inputAmp = 0.02f,
+                playbackAmp = 0.4f
+            )
+        )
+        assertTrue(
+            com.lyra.ai.core.voice.AudioStreamManager.shouldDuckForEcho(
+                aecEnabled = false,
+                sinceModelAudioMs = 50L,
+                inputAmp = 0.06f,
+                playbackAmp = 0.35f
+            )
+        )
+        // Loud user barge-in passes straight through untouched
+        assertFalse(
+            com.lyra.ai.core.voice.AudioStreamManager.shouldDuckForEcho(
+                aecEnabled = false,
+                sinceModelAudioMs = 50L,
+                inputAmp = 0.28f,
+                playbackAmp = 0.35f
+            )
+        )
+        // Outside echo tail never ducks
+        assertFalse(
+            com.lyra.ai.core.voice.AudioStreamManager.shouldDuckForEcho(
+                aecEnabled = false,
+                sinceModelAudioMs = 500L,
+                inputAmp = 0.02f,
+                playbackAmp = 0.35f
+            )
+        )
+
+        val pcm = shortArrayOf(1000, -1000, 10_000, -10_000)
+        com.lyra.ai.core.voice.AudioStreamManager.attenuatePcm16InPlace(pcm, pcm.size, 0.2f)
+        assertEquals(200.toShort(), pcm[0])
+        assertEquals((-200).toShort(), pcm[1])
+        assertEquals(2000.toShort(), pcm[2])
+        assertEquals((-2000).toShort(), pcm[3])
+    }
+
+    @Test
+    fun `gemini live setup includes tuned VAD sensitivity and prefix padding with fallback toggle`() {
+        val client = GeminiLiveClient()
+        val tunedVad = client.buildSetupMessage(
+            modelId = "gemini-4-live",
+            voiceName = "Aoede",
+            pauseAfterSpeak = PauseAfterSpeak.AUTO,
+            systemInstruction = "Be helpful.",
+            affectiveVoice = true,
+            includeAffectiveField = false,
+            includeTunedVadFields = true
+        ).getJSONObject("setup")
+            .getJSONObject("realtimeInputConfig")
+            .getJSONObject("automaticActivityDetection")
+
+        assertFalse(tunedVad.getBoolean("disabled"))
+        assertEquals("START_SENSITIVITY_HIGH", tunedVad.getString("startOfSpeechSensitivity"))
+        assertEquals("END_SENSITIVITY_HIGH", tunedVad.getString("endOfSpeechSensitivity"))
+        assertEquals(240, tunedVad.getInt("prefixPaddingMs"))
+        assertEquals(700, tunedVad.getInt("silenceDurationMs"))
+
+        val fallbackVad = client.buildSetupMessage(
+            modelId = "gemini-4-live",
+            voiceName = "Aoede",
+            pauseAfterSpeak = PauseAfterSpeak.AUTO,
+            systemInstruction = "Be helpful.",
+            affectiveVoice = true,
+            includeAffectiveField = false,
+            includeTunedVadFields = false
+        ).getJSONObject("setup")
+            .getJSONObject("realtimeInputConfig")
+            .getJSONObject("automaticActivityDetection")
+
+        assertFalse(fallbackVad.has("startOfSpeechSensitivity"))
+        assertFalse(fallbackVad.has("endOfSpeechSensitivity"))
+        assertFalse(fallbackVad.has("prefixPaddingMs"))
+        assertEquals(700, fallbackVad.getInt("silenceDurationMs"))
+    }
+
+    @Test
+    fun `tuned VAD unsupported cache tracks models and clears cleanly`() {
+        GeminiLiveClient.clearCachedLiveModel()
+        assertFalse(GeminiLiveClient.isTunedVadUnsupported("gemini-4-live"))
+        GeminiLiveClient.markTunedVadUnsupported("Gemini-4-Live")
+        assertTrue(GeminiLiveClient.isTunedVadUnsupported("gemini-4-live"))
+        GeminiLiveClient.clearCachedLiveModel()
+        assertFalse(GeminiLiveClient.isTunedVadUnsupported("gemini-4-live"))
+    }
 }
+
 

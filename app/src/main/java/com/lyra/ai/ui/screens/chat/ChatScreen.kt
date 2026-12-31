@@ -278,6 +278,23 @@ fun ChatScreen(
                     color = palette.textPrimary,
                     modifier = Modifier.weight(1f)
                 )
+                if (state.canRetry) {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = viewModel::retryLastPrompt)
+                            .padding(horizontal = 12.dp)
+                            .testTag("chat_retry_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Retry",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.cyanGlow
+                        )
+                    }
+                }
                 IconButton(onClick = viewModel::dismissError) {
                     Icon(Icons.Outlined.Close, contentDescription = "Dismiss error", tint = palette.textPrimary, modifier = Modifier.size(18.dp))
                 }
@@ -349,7 +366,10 @@ fun ChatScreen(
                     }
                     if (state.isStreaming) {
                         item(key = "streaming_bubble") {
-                            StreamingBubble(text = state.streamingBuffer)
+                            StreamingBubble(
+                                text = state.streamingBuffer,
+                                statusNote = state.streamStatusNote
+                            )
                         }
                     }
                 }
@@ -705,7 +725,10 @@ private fun ChatBubble(message: ChatMessageEntity) {
 }
 
 @Composable
-private fun StreamingBubble(text: String) {
+private fun StreamingBubble(
+    text: String,
+    statusNote: String? = null
+) {
     val palette = LyraThemeTokens.palette
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -724,8 +747,8 @@ private fun StreamingBubble(text: String) {
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
             Text(
-                text = text.ifEmpty { "Soch rahi hoon..." },
-                color = palette.textPrimary,
+                text = text.ifEmpty { statusNote ?: "Soch rahi hoon..." },
+                color = if (text.isEmpty() && statusNote != null) palette.cyanGlow else palette.textPrimary,
                 style = MaterialTheme.typography.bodyLarge
             )
         }

@@ -37,9 +37,9 @@ enum class VoicePreset(val title: String, val subtitle: String, val badge: Strin
 }
 
 enum class PauseAfterSpeak(val label: String, val silenceMs: Long) {
-    AUTO("Auto", 900L),
-    FAST("Fast", 550L),
-    PATIENT("Sabar wala", 1500L),
+    AUTO("Auto", 700L),
+    FAST("Fast", 480L),
+    PATIENT("Sabar wala", 1400L),
     OFF("Off", 0L)
 }
 

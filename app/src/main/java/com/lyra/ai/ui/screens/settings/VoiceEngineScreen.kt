@@ -1042,7 +1042,7 @@ fun VoiceEngineScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("Voice Engine Diagnostics", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
                                 Text(
-                                    text = "${diagnosticsEntries.size} log events · AEC:${if (liveSnapshot.aecEnabled) "ON" else "-"} NS:${if (liveSnapshot.nsEnabled) "ON" else "-"} AGC:${if (liveSnapshot.agcEnabled) "ON" else "-"}",
+                                    text = "${diagnosticsEntries.size} log events · ${liveSnapshot.audioSourceLabel} · AEC:${if (liveSnapshot.aecEnabled) "ON" else "-"} NS:${if (liveSnapshot.nsEnabled) "ON" else "-"} AGC:${if (liveSnapshot.agcEnabled) "ON" else "-"}${if (liveSnapshot.softwareEchoDuckingActive) " · SoftEcho" else ""}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = palette.textSecondary
                                 )

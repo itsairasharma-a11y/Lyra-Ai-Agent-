@@ -54,9 +54,11 @@ data class ChatUiState(
     val pendingAttachment: SelectedAttachment? = null,
     val isStreaming: Boolean = false,
     val streamingBuffer: String = "",
+    val streamStatusNote: String? = null,
     val statusText: String = "LYRA is live",
     val hasKey: Boolean = false,
     val errorBanner: String? = null,
+    val canRetry: Boolean = false,
     val agentToolsEnabled: Boolean = true,
     val devPanelExpanded: Boolean = false,
     val lastBridgeCheck: String? = null,
@@ -94,6 +96,7 @@ class ChatViewModel(
     private val localState = MutableStateFlow(ChatUiState())
     private var streamingJob: Job? = null
     private var latestAttachmentInSession: SelectedAttachment? = null
+    private var lastFailedPrompt: String? = null
 
     private val messagesFlow = activeSessionIdFlow.flatMapLatest { sessionId ->
         if (sessionId <= 0L) flowOf(emptyList())
@@ -255,11 +258,18 @@ class ChatViewModel(
     }
 
     fun updateInput(text: String) {
-        localState.update { it.copy(input = text, errorBanner = null) }
+        localState.update { it.copy(input = text, errorBanner = null, canRetry = false) }
     }
 
     fun dismissError() {
-        localState.update { it.copy(errorBanner = null) }
+        localState.update { it.copy(errorBanner = null, canRetry = false) }
+    }
+
+    fun retryLastPrompt() {
+        val retryText = lastFailedPrompt ?: return
+        lastFailedPrompt = null
+        localState.update { it.copy(errorBanner = null, canRetry = false) }
+        sendPrompt(overrideText = retryText)
     }
 
     fun attachUri(context: Context, uri: Uri) {
@@ -381,27 +391,8 @@ class ChatViewModel(
                 return@launch
             }
 
-            // Unified single-brain bridge: when Gemini Live is actively connected on the same session,
-            // route typed Gemini prompts straight into the Live WebSocket so the exact same brain replies
-            // instantly in BOTH real-time voice audio and synced chat transcript!
-            val canRouteToLive = attachment == null &&
-                prefs.activeProvider == LlmProviderType.GEMINI &&
-                LyraLiveService.isLiveConnected()
-            if (canRouteToLive && LyraLiveService.sendTextTurn(text)) {
-                localState.update {
-                    it.copy(
-                        input = if (overrideText == null) "" else it.input,
-                        pendingAttachment = null,
-                        errorBanner = null
-                    )
-                }
-                prefsRepo.incrementUsage()
-                if (prefs.autoRememberAfterChat && text.length >= 12) {
-                    extractAndSaveFactsAsync(text, "", prefs, apiKey)
-                }
-                return@launch
-            }
-
+            // Always use fast direct text streaming for Chat messages (even while Live Voice is connected).
+            // Completed user + assistant turns are silently synced into the active Live session & shared memory.
             latestAttachmentInSession = attachment
             localState.update {
                 it.copy(
@@ -409,7 +400,9 @@ class ChatViewModel(
                     pendingAttachment = null,
                     isStreaming = true,
                     streamingBuffer = "",
-                    errorBanner = null
+                    streamStatusNote = null,
+                    errorBanner = null,
+                    canRetry = false
                 )
             }
 
@@ -471,21 +464,36 @@ class ChatViewModel(
                     when (event) {
                         is StreamEvent.Delta -> {
                             replyBuffer.append(event.text)
-                            localState.update { it.copy(streamingBuffer = replyBuffer.toString()) }
+                            localState.update {
+                                it.copy(streamingBuffer = replyBuffer.toString(), streamStatusNote = null)
+                            }
+                        }
+                        is StreamEvent.Status -> {
+                            localState.update { it.copy(streamStatusNote = event.message) }
                         }
                         is StreamEvent.Error -> {
+                            lastFailedPrompt = text
                             chatRepo.addMessage(sessionId = sessionId, role = "model", content = event.message, isError = true)
                             localState.update {
-                                it.copy(isStreaming = false, streamingBuffer = "", errorBanner = event.message)
+                                it.copy(
+                                    isStreaming = false,
+                                    streamingBuffer = "",
+                                    streamStatusNote = null,
+                                    errorBanner = event.message,
+                                    canRetry = text.isNotBlank()
+                                )
                             }
                         }
                         StreamEvent.Done -> {
+                            lastFailedPrompt = null
                             val finalText = replyBuffer.toString().ifBlank { "Mujhe koi jawab nahi mila. Dobara poochho." }
                             chatRepo.addMessage(sessionId = sessionId, role = "model", content = finalText)
                             // Keep any active Live session context silently synchronized with this REST chat turn
                             LyraLiveService.syncBackgroundMessage("user", text)
                             LyraLiveService.syncBackgroundMessage("model", finalText)
-                            localState.update { it.copy(isStreaming = false, streamingBuffer = "") }
+                            localState.update {
+                                it.copy(isStreaming = false, streamingBuffer = "", streamStatusNote = null, canRetry = false)
+                            }
                             if (prefs.autoRememberAfterChat && text.length >= 12) {
                                 extractAndSaveFactsAsync(text, finalText, prefs, apiKey)
                             }
@@ -541,7 +549,7 @@ class ChatViewModel(
         streamingJob?.cancel()
         val partial = localState.value.streamingBuffer.trim()
         val sessionId = activeSessionIdFlow.value
-        localState.update { it.copy(isStreaming = false, streamingBuffer = "") }
+        localState.update { it.copy(isStreaming = false, streamingBuffer = "", streamStatusNote = null) }
         if (partial.isNotEmpty() && sessionId > 0L) {
             viewModelScope.launch { chatRepo.addMessage(sessionId = sessionId, role = "model", content = partial) }
         }

@@ -3,11 +3,16 @@ package com.lyra.ai.core.llm
 import android.util.Base64
 import com.lyra.ai.core.voice.VoiceDiagnosticsLog
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -365,10 +370,14 @@ class GeminiClient(
         var lastError = "Gemini se connection nahi hua. Dobara try karo."
         var emittedAnyDelta = false
 
-        for (candidate in candidates) {
+        for ((candidateIdx, candidate) in candidates.withIndex()) {
+            if (candidateIdx > 0 && !emittedAnyDelta) {
+                emit(StreamEvent.Status("Slow response — fast model '$candidate' try ho raha hai..."))
+            }
             for (apiVersion in candidateApiVersions(candidate)) {
                 var includeThinking = thinkingMode
                 var retryCount = 0
+                var sawTimeoutOrBusy = false
 
                 while (retryCount < 2) {
                     retryCount++
@@ -382,104 +391,159 @@ class GeminiClient(
 
                     var advanceToNextVersion = false
                     var advanceToNextModel = false
+                    var finishedStream = false
+                    var fatalError: String? = null
+
+                    val call = okHttpClient.newCall(request)
+                    val gotFirstByte = AtomicBoolean(false)
+                    val lastByteMs = AtomicLong(System.currentTimeMillis())
+                    val stalledByWatchdog = AtomicBoolean(false)
 
                     try {
-                        okHttpClient.newCall(request).execute().use { response ->
-                            val code = response.code
-                            if (code in 200..299) {
-                                val bodyStream = response.body?.byteStream()
-                                if (bodyStream == null) {
-                                    lastError = "Gemini se khaali response aaya."
-                                    advanceToNextModel = true
-                                    return@use
+                        coroutineScope {
+                            val watchdog: Job = launch(Dispatchers.Default) {
+                                while (true) {
+                                    delay(500L)
+                                    val now = System.currentTimeMillis()
+                                    val limit = if (gotFirstByte.get()) SSE_STALL_TIMEOUT_MS else FIRST_BYTE_TIMEOUT_MS
+                                    if (now - lastByteMs.get() >= limit) {
+                                        stalledByWatchdog.set(true)
+                                        call.cancel()
+                                        break
+                                    }
                                 }
-                                BufferedReader(InputStreamReader(bodyStream, Charsets.UTF_8)).use { reader ->
-                                    var line: String?
-                                    val dataBuffer = StringBuilder()
-                                    while (reader.readLine().also { line = it } != null) {
-                                        val current = line ?: continue
-                                        when {
-                                            current.startsWith("data:") -> {
-                                                dataBuffer.append(current.removePrefix("data:").trim())
+                            }
+                            try {
+                                call.execute().use { response ->
+                                    lastByteMs.set(System.currentTimeMillis())
+                                    val code = response.code
+                                    if (code in 200..299) {
+                                        val bodyStream = response.body?.byteStream()
+                                        if (bodyStream == null) {
+                                            lastError = "Gemini se khaali response aaya."
+                                            advanceToNextModel = true
+                                            return@use
+                                        }
+                                        BufferedReader(InputStreamReader(bodyStream, Charsets.UTF_8)).use { reader ->
+                                            var line: String?
+                                            val dataBuffer = StringBuilder()
+                                            while (reader.readLine().also { line = it } != null) {
+                                                lastByteMs.set(System.currentTimeMillis())
+                                                val current = line ?: continue
+                                                when {
+                                                    current.startsWith("data:") -> {
+                                                        dataBuffer.append(current.removePrefix("data:").trim())
+                                                    }
+                                                    current.isBlank() && dataBuffer.isNotEmpty() -> {
+                                                        val chunkJson = dataBuffer.toString()
+                                                        dataBuffer.setLength(0)
+                                                        val text = parseSseChunk(chunkJson)
+                                                        if (text.isNotEmpty()) {
+                                                            gotFirstByte.set(true)
+                                                            emittedAnyDelta = true
+                                                            emit(StreamEvent.Delta(text))
+                                                        }
+                                                    }
+                                                }
                                             }
-                                            current.isBlank() && dataBuffer.isNotEmpty() -> {
-                                                val chunkJson = dataBuffer.toString()
-                                                dataBuffer.setLength(0)
-                                                val text = parseSseChunk(chunkJson)
+                                            if (dataBuffer.isNotEmpty()) {
+                                                val text = parseSseChunk(dataBuffer.toString())
                                                 if (text.isNotEmpty()) {
+                                                    gotFirstByte.set(true)
                                                     emittedAnyDelta = true
                                                     emit(StreamEvent.Delta(text))
                                                 }
                                             }
                                         }
-                                    }
-                                    if (dataBuffer.isNotEmpty()) {
-                                        val text = parseSseChunk(dataBuffer.toString())
-                                        if (text.isNotEmpty()) {
-                                            emittedAnyDelta = true
-                                            emit(StreamEvent.Delta(text))
+                                        markModelHealthy(candidate, apiVersion)
+                                        if (!candidate.equals(cleanPref, ignoreCase = true)) {
+                                            VoiceDiagnosticsLog.info(
+                                                "GeminiChat",
+                                                "Fast fallback OK: $candidate ($apiVersion) used instead of $cleanPref"
+                                            )
                                         }
+                                        finishedStream = true
+                                        return@use
+                                    }
+
+                                    val errBody = response.body?.string().orEmpty()
+                                    lastError = parseErrorMessage(code, errBody)
+
+                                    if (isAuthError(code, errBody)) {
+                                        fatalError = lastError
+                                        return@use
+                                    }
+
+                                    // Retry same model once cleanly without thinkingConfig if rejected
+                                    if (code == 400 && includeThinking && errBody.contains("thinking", ignoreCase = true)) {
+                                        includeThinking = false
+                                        return@use
+                                    }
+
+                                    // 404 / 429 / 5xx -> mark cooldown and immediately switch to next healthy model
+                                    markModelCooldown(candidate, code)
+                                    if (code == 429 || code in 500..599) sawTimeoutOrBusy = true
+                                    VoiceDiagnosticsLog.warn(
+                                        "GeminiChat",
+                                        "$candidate ($apiVersion) HTTP $code — switching fast to next fallback"
+                                    )
+                                    if (shouldTryAlphaFor(candidate, code) && apiVersion == API_V1_BETA) {
+                                        advanceToNextVersion = true
+                                    } else {
+                                        advanceToNextModel = true
                                     }
                                 }
-                                markModelHealthy(candidate, apiVersion)
-                                if (!candidate.equals(cleanPref, ignoreCase = true)) {
-                                    VoiceDiagnosticsLog.info(
-                                        "GeminiChat",
-                                        "Fast fallback OK: $candidate ($apiVersion) used instead of $cleanPref"
-                                    )
-                                }
-                                emit(StreamEvent.Done)
-                                return@flow
-                            }
-
-                            val errBody = response.body?.string().orEmpty()
-                            lastError = parseErrorMessage(code, errBody)
-
-                            if (isAuthError(code, errBody)) {
-                                emit(StreamEvent.Error(lastError))
-                                return@flow
-                            }
-
-                            // Retry same model once cleanly without thinkingConfig if rejected
-                            if (code == 400 && includeThinking && errBody.contains("thinking", ignoreCase = true)) {
-                                includeThinking = false
-                                return@use
-                            }
-
-                            // 404 / 429 / 5xx -> mark cooldown and immediately switch to next healthy model
-                            markModelCooldown(candidate, code)
-                            VoiceDiagnosticsLog.warn(
-                                "GeminiChat",
-                                "$candidate ($apiVersion) HTTP $code — switching fast to next fallback"
-                            )
-                            if (shouldTryAlphaFor(candidate, code) && apiVersion == API_V1_BETA) {
-                                advanceToNextVersion = true
-                            } else {
-                                advanceToNextModel = true
+                            } finally {
+                                watchdog.cancel()
                             }
                         }
+                        if (finishedStream) {
+                            emit(StreamEvent.Done)
+                            return@flow
+                        }
+                        if (fatalError != null) {
+                            emit(StreamEvent.Error(fatalError!!))
+                            return@flow
+                        }
                     } catch (e: Exception) {
-                        lastError = friendlyThrowable(e)
+                        val isTimeout = stalledByWatchdog.get() || e is SocketTimeoutException
+                        lastError = if (stalledByWatchdog.get()) {
+                            "Response slow tha ($candidate) — doosra fast model try kar rahe hain."
+                        } else {
+                            friendlyThrowable(e)
+                        }
                         if (emittedAnyDelta) {
                             emit(StreamEvent.Error(lastError))
                             return@flow
                         }
-                        if (isOfflineError(e)) {
+                        if (isOfflineError(e) && !stalledByWatchdog.get()) {
                             emit(StreamEvent.Error(lastError))
                             return@flow
                         }
-                        if (retryCount < 2) {
-                            delay(250L)
+                        if (isTimeout) {
+                            sawTimeoutOrBusy = true
+                            markModelCooldown(candidate, 503)
+                            // If thinking mode stalled on this model, try once without thinking; otherwise move on immediately
+                            if (includeThinking) {
+                                includeThinking = false
+                                emit(StreamEvent.Status("Thinking slow tha — fast reply mode try ho raha hai..."))
+                                continue
+                            }
+                            VoiceDiagnosticsLog.warn("GeminiChat", "$candidate ($apiVersion) timed out — switching immediately")
+                            advanceToNextModel = true
+                        } else if (retryCount < 2) {
+                            delay(200L)
                             continue
+                        } else {
+                            advanceToNextModel = true
                         }
-                        advanceToNextModel = true
                     }
 
                     if (advanceToNextVersion || advanceToNextModel) break
                 }
 
-                // If model failed with 429/5xx, skip v1alpha and switch straight to a different model
-                if (lastError.contains("429") || lastError.contains("busy", ignoreCase = true)) {
+                // If model timed out or failed with 429/5xx, skip v1alpha and switch straight to a different model
+                if (sawTimeoutOrBusy) {
                     break
                 }
             }
@@ -782,7 +846,9 @@ class GeminiClient(
         const val DEFAULT_MODEL = "gemini-3.8-flash"
 
         private const val MAX_MODEL_PAGES = 5
-        private const val MAX_FALLBACK_CANDIDATES = 8
+        private const val MAX_FALLBACK_CANDIDATES = 4
+        internal const val FIRST_BYTE_TIMEOUT_MS = 14_000L
+        internal const val SSE_STALL_TIMEOUT_MS = 18_000L
         private const val COOLDOWN_404_MS = 10 * 60_000L // 10 min skip for unavailable model
         private const val COOLDOWN_BUSY_MS = 45_000L // 45s skip for 429 / 5xx busy model
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
@@ -995,9 +1061,9 @@ class GeminiClient(
         private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
             .retryOnConnectionFailure(true)
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(90, TimeUnit.SECONDS)
-            .writeTimeout(25, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
             .build()
     }
 }

@@ -706,6 +706,7 @@ class GeminiLiveClient(
         callbacks: LiveSessionCallbacks,
         affectiveVoice: Boolean = true,
         includeAffectiveField: Boolean = affectiveVoice,
+        includeTunedVadFields: Boolean = true,
         useSessionResumption: Boolean = true,
         apiVersion: String = lastVerifiedApiVersion
     ) {
@@ -723,7 +724,7 @@ class GeminiLiveClient(
         val handle = if (useSessionResumption) sessionResumptionHandle else null
         VoiceDiagnosticsLog.info(
             "GeminiLive",
-            "Connecting $modelId ($apiVersion, voice=$voiceName, affective=$affectiveVoice, resume=${handle != null})"
+            "Connecting $modelId ($apiVersion, voice=$voiceName, affectiveField=$includeAffectiveField, tonePrompt=$affectiveVoice, tunedVad=$includeTunedVadFields, resume=${handle != null})"
         )
 
         val createdWs = okHttpClient.newWebSocket(request, object : WebSocketListener() {
@@ -737,6 +738,7 @@ class GeminiLiveClient(
                     systemInstruction = systemInstruction,
                     affectiveVoice = affectiveVoice,
                     includeAffectiveField = includeAffectiveField,
+                    includeTunedVadFields = includeTunedVadFields,
                     resumptionHandle = handle
                 )
                 val sent = runCatching { ws.send(setupMsg.toString()) }.getOrDefault(false)
@@ -1199,6 +1201,7 @@ class GeminiLiveClient(
         systemInstruction: String,
         affectiveVoice: Boolean = true,
         includeAffectiveField: Boolean = affectiveVoice,
+        includeTunedVadFields: Boolean = true,
         resumptionHandle: String? = null
     ): JSONObject {
         val fullModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
@@ -1249,6 +1252,11 @@ class GeminiLiveClient(
                 put("disabled", true)
             } else {
                 put("disabled", false)
+                if (includeTunedVadFields) {
+                    put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                    put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                    put("prefixPaddingMs", VAD_PREFIX_PADDING_MS)
+                }
                 put("silenceDurationMs", pauseAfterSpeak.silenceMs.toInt())
             }
         }
@@ -1364,6 +1372,8 @@ class GeminiLiveClient(
         internal var lastVerifiedApiVersion: String = API_V1_BETA
 
         private val unsupportedAffectiveModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        private val unsupportedTunedVadModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        internal const val VAD_PREFIX_PADDING_MS = 240
 
         fun markAffectiveUnsupported(modelId: String) {
             if (modelId.isNotBlank()) unsupportedAffectiveModels.add(modelId.trim().lowercase())
@@ -1372,10 +1382,20 @@ class GeminiLiveClient(
         fun isAffectiveUnsupported(modelId: String): Boolean =
             unsupportedAffectiveModels.contains(modelId.trim().lowercase())
 
+        fun getUnsupportedAffectiveModels(): Set<String> = unsupportedAffectiveModels.toSet()
+
+        fun markTunedVadUnsupported(modelId: String) {
+            if (modelId.isNotBlank()) unsupportedTunedVadModels.add(modelId.trim().lowercase())
+        }
+
+        fun isTunedVadUnsupported(modelId: String): Boolean =
+            unsupportedTunedVadModels.contains(modelId.trim().lowercase())
+
         fun clearCachedLiveModel() {
             lastVerifiedModelId = null
             lastVerifiedApiVersion = API_V1_BETA
             unsupportedAffectiveModels.clear()
+            unsupportedTunedVadModels.clear()
         }
 
         internal fun wsEndpointFor(apiVersion: String): String =

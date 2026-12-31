@@ -34,11 +34,13 @@ import java.util.concurrent.atomic.AtomicLong
 data class AudioRouteStatus(
     val capturing: Boolean = false,
     val routeLabel: String = "Idle",
+    val audioSourceLabel: String = "Idle",
     val isBluetoothActive: Boolean = false,
     val isHeadsetConnected: Boolean = false,
     val aecEnabled: Boolean = false,
     val nsEnabled: Boolean = false,
     val agcEnabled: Boolean = false,
+    val softwareEchoDuckingActive: Boolean = false,
     val lastError: String? = null
 )
 
@@ -73,6 +75,10 @@ class AudioStreamManager(
     private val muted = AtomicBoolean(false)
     private val running = AtomicBoolean(false)
     private val lastModelAudioEndMs = AtomicLong(0L)
+    @Volatile
+    private var lastPlaybackAmplitude: Float = 0f
+    @Volatile
+    private var currentAudioSource: Int = MediaRecorder.AudioSource.VOICE_COMMUNICATION
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
     private var previousSpeakerState: Boolean = false
     private var audioFocusRequest: AudioFocusRequest? = null
@@ -128,14 +134,18 @@ class AudioStreamManager(
         if (running.get()) return true
         stop()
 
-        val recorder = createInitializedRecorder(MediaRecorder.AudioSource.VOICE_COMMUNICATION) ?: run {
+        val initResult = AUDIO_SOURCE_ORDER.firstNotNullOfOrNull { src ->
+            createInitializedRecorder(src)?.let { rec -> src to rec }
+        } ?: run {
             _routeStatus.value = _routeStatus.value.copy(
                 capturing = false,
                 lastError = "AudioRecord initialize nahi hua (mic busy ya permission denied)."
             )
-            VoiceDiagnosticsLog.error("Audio", "AudioRecord initialization failed")
+            VoiceDiagnosticsLog.error("Audio", "AudioRecord initialization failed across all sources")
             return false
         }
+        currentAudioSource = initResult.first
+        val recorder = initResult.second
         attachAudioEffects(recorder.audioSessionId)
 
         val playMinBuf = AudioTrack.getMinBufferSize(
@@ -196,7 +206,9 @@ class AudioStreamManager(
                 if (!running.get() || packet.pcmBytes.isEmpty()) continue
                 if (packet.generation != playbackGeneration.get()) continue
                 lastModelAudioEndMs.set(System.currentTimeMillis())
-                packet.onAmplitude(computePcmByteAmplitude(packet.pcmBytes))
+                val pAmp = computePcmByteAmplitude(packet.pcmBytes)
+                lastPlaybackAmplitude = pAmp
+                packet.onAmplitude(pAmp)
                 synchronized(playbackLock) {
                     val currentTrack = audioTrack ?: return@synchronized
                     if (packet.generation != playbackGeneration.get()) return@synchronized
@@ -221,15 +233,25 @@ class AudioStreamManager(
                 val read = runCatching { activeRecorder.read(frameSamples, 0, frameSamples.size) }.getOrDefault(AudioRecord.ERROR)
                 if (read <= 0) {
                     consecutiveErrors++
-                    if (consecutiveErrors == 1 || consecutiveErrors % 10 == 0) {
-                        VoiceDiagnosticsLog.warn("Audio", "AudioRecord read error=$read (attempt $consecutiveErrors)")
+                    if (consecutiveErrors == 1 || consecutiveErrors % 5 == 0) {
+                        VoiceDiagnosticsLog.warn(
+                            "Audio",
+                            "AudioRecord read error=$read on ${audioSourceLabel(currentAudioSource)} (attempt $consecutiveErrors)"
+                        )
                     }
                     if (consecutiveErrors >= MAX_CONSECUTIVE_READ_ERRORS) {
-                        val recovered = recreateRecorder(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                        val nextSource = nextAudioSourceFallback(currentAudioSource) ?: MediaRecorder.AudioSource.MIC
+                        val previousLabel = audioSourceLabel(currentAudioSource)
+                        val recovered = recreateRecorder(nextSource)
                         if (recovered != null) {
+                            currentAudioSource = nextSource
                             activeRecorder = recovered
                             consecutiveErrors = 0
-                            VoiceDiagnosticsLog.info("Audio", "AudioRecord recovered after interruption")
+                            VoiceDiagnosticsLog.info(
+                                "Audio",
+                                "AudioRecord recovered: $previousLabel -> ${audioSourceLabel(nextSource)}"
+                            )
+                            updateRouteSnapshot()
                             continue
                         } else {
                             val errMsg = "Mic recover nahi hua (error $read)."
@@ -255,10 +277,13 @@ class AudioStreamManager(
 
                 ringBuffer.write(frameSamples, read)
 
-                // Soft post-speech barge-in echo gate so quiet user speech isn't dropped
+                // Never drop continuous PCM chunks; when hardware AEC is unavailable,
+                // apply gentle software echo-ducking during speaker playback instead so
+                // loud real user barge-in still passes cleanly while echo leakage is suppressed.
+                val hasHardwareAec = echoCanceler?.enabled == true
                 val sinceModelAudio = System.currentTimeMillis() - lastModelAudioEndMs.get()
-                if (sinceModelAudio in 0..BARGE_IN_GATE_MS && amp < 0.045f) {
-                    continue
+                if (shouldDuckForEcho(hasHardwareAec, sinceModelAudio, amp, lastPlaybackAmplitude)) {
+                    attenuatePcm16InPlace(frameSamples, read, ECHO_DUCK_FACTOR)
                 }
 
                 val byteCount = read * 2
@@ -272,6 +297,11 @@ class AudioStreamManager(
             onPlaybackAmplitude(0f)
         }
         updateRouteSnapshot()
+        val snap = _routeStatus.value
+        VoiceDiagnosticsLog.info(
+            "Audio",
+            "Capture active (${snap.audioSourceLabel}, route=${snap.routeLabel}, AEC=${snap.aecEnabled}, NS=${snap.nsEnabled}, AGC=${snap.agcEnabled}, softEcho=${snap.softwareEchoDuckingActive})"
+        )
         return true
     }
 
@@ -288,6 +318,7 @@ class AudioStreamManager(
 
     fun flushPlayback() {
         val nextGen = playbackGeneration.incrementAndGet()
+        lastPlaybackAmplitude = 0f
         val ch = playbackChannel
         if (ch != null) {
             while (ch.tryReceive().isSuccess) {
@@ -308,6 +339,7 @@ class AudioStreamManager(
     fun stop() {
         if (!running.getAndSet(false) && audioRecord == null && audioTrack == null) return
         playbackGeneration.incrementAndGet()
+        lastPlaybackAmplitude = 0f
 
         captureJob?.cancel()
         captureJob = null
@@ -500,14 +532,17 @@ class AudioStreamManager(
             hasWired -> "Wired/USB headset"
             else -> "Speakerphone"
         }
+        val aecOn = echoCanceler?.enabled == true
         _routeStatus.value = AudioRouteStatus(
             capturing = running.get(),
             routeLabel = label,
+            audioSourceLabel = if (running.get()) audioSourceLabel(currentAudioSource) else "Idle",
             isBluetoothActive = hasBt,
             isHeadsetConnected = hasWired,
-            aecEnabled = echoCanceler?.enabled == true,
+            aecEnabled = aecOn,
             nsEnabled = noiseSuppressor?.enabled == true,
             agcEnabled = gainControl?.enabled == true,
+            softwareEchoDuckingActive = running.get() && !aecOn,
             lastError = null
         )
     }
@@ -588,10 +623,57 @@ class AudioStreamManager(
         const val MIC_SAMPLE_RATE = 16_000
         const val PLAY_SAMPLE_RATE = 24_000
         const val CHUNK_SAMPLES = 320 // 20 ms @ 16 kHz for ultra-low Live latency
-        const val BARGE_IN_GATE_MS = 100L
+        const val ECHO_TAIL_MS = 280L
+        const val ECHO_DUCK_FACTOR = 0.16f
         private const val PLAYBACK_QUEUE_CAPACITY = 48
-        private const val MAX_CONSECUTIVE_READ_ERRORS = 12
-        private const val READ_ERROR_BACKOFF_MS = 60L
+        private const val MAX_CONSECUTIVE_READ_ERRORS = 8
+        private const val READ_ERROR_BACKOFF_MS = 45L
         private val EMPTY_BYTES = ByteArray(0)
+
+        internal val AUDIO_SOURCE_ORDER = listOf(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        )
+
+        internal fun nextAudioSourceFallback(currentSource: Int): Int? {
+            val idx = AUDIO_SOURCE_ORDER.indexOf(currentSource)
+            return if (idx in 0 until AUDIO_SOURCE_ORDER.lastIndex) {
+                AUDIO_SOURCE_ORDER[idx + 1]
+            } else {
+                null
+            }
+        }
+
+        internal fun audioSourceLabel(source: Int): String = when (source) {
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION -> "VOICE_COMM"
+            MediaRecorder.AudioSource.VOICE_RECOGNITION -> "VOICE_REC"
+            MediaRecorder.AudioSource.MIC -> "MIC"
+            else -> "SRC_$source"
+        }
+
+        internal fun shouldDuckForEcho(
+            aecEnabled: Boolean,
+            sinceModelAudioMs: Long,
+            inputAmp: Float,
+            playbackAmp: Float
+        ): Boolean {
+            if (aecEnabled) return false
+            if (sinceModelAudioMs !in 0..ECHO_TAIL_MS) return false
+            // Elevated barge-in threshold proportional to speaker output so echo is attenuated
+            // while deliberate human interruption passes straight through untouched.
+            val bargeInThreshold = (0.045f + playbackAmp * 0.25f).coerceIn(0.045f, 0.18f)
+            return inputAmp < bargeInThreshold
+        }
+
+        internal fun attenuatePcm16InPlace(samples: ShortArray, length: Int, factor: Float) {
+            val safeLen = length.coerceAtMost(samples.size)
+            val safeFactor = factor.coerceIn(0f, 1f)
+            for (i in 0 until safeLen) {
+                samples[i] = (samples[i] * safeFactor).toInt()
+                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                    .toShort()
+            }
+        }
     }
 }

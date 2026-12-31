@@ -47,14 +47,16 @@ data class LiveServiceSnapshot(
     val activeModelId: String = "",
     val lastTranscript: String = "",
     val lastUserTranscript: String = "",
-    val statusDetail: String = "Mic mute hai — unmute ya live tap karo",
+    val statusDetail: String = "Live Voice ready — connecting...",
     val amplitude: Float = 0f,
     val overlayPermissionGranted: Boolean = false,
     val audioRouteLabel: String = "Idle",
+    val audioSourceLabel: String = "Idle",
     val isBluetoothActive: Boolean = false,
     val aecEnabled: Boolean = false,
     val nsEnabled: Boolean = false,
     val agcEnabled: Boolean = false,
+    val softwareEchoDuckingActive: Boolean = false,
     val sessionResumable: Boolean = false,
     val pttActive: Boolean = false
 )
@@ -87,6 +89,7 @@ class LyraLiveService : Service() {
     private var shouldResetTranscript = false
     private val reconnectAttempts = AtomicInteger(0)
     private var retriedWithoutAffectiveField = false
+    private var retriedWithoutTunedVadFields = false
     private var screenReceiverRegistered = false
     private var networkCallbackRegistered = false
     private var connectivityManager: ConnectivityManager? = null
@@ -139,6 +142,7 @@ class LyraLiveService : Service() {
         overlayController = RainbowGlowOverlayController(this)
         ttsManager = LyraTtsManager(this)
         createNotificationChannel()
+        hydrateUnsupportedModelCaps()
         registerScreenReceiver()
         registerNetworkCallback()
 
@@ -149,10 +153,12 @@ class LyraLiveService : Service() {
                 updateSnapshot {
                     it.copy(
                         audioRouteLabel = route.routeLabel,
+                        audioSourceLabel = route.audioSourceLabel,
                         isBluetoothActive = route.isBluetoothActive,
                         aecEnabled = route.aecEnabled,
                         nsEnabled = route.nsEnabled,
-                        agcEnabled = route.agcEnabled
+                        agcEnabled = route.agcEnabled,
+                        softwareEchoDuckingActive = route.softwareEchoDuckingActive
                     )
                 }
             }
@@ -185,7 +191,17 @@ class LyraLiveService : Service() {
         }
 
         when (intent.action) {
-            ACTION_START, ACTION_WAKE -> {
+            ACTION_START, ACTION_WAKE, ACTION_START_IF_IDLE -> {
+                val curState = _snapshot.value.state
+                val alreadyActive = _snapshot.value.isServiceRunning && curState in setOf(
+                    LiveVoiceState.CONNECTING,
+                    LiveVoiceState.LISTENING,
+                    LiveVoiceState.THINKING,
+                    LiveVoiceState.SPEAKING
+                )
+                if (intent.action == ACTION_START_IF_IDLE && alreadyActive) {
+                    return START_STICKY
+                }
                 if (!startMicForegroundSafely(LiveVoiceState.CONNECTING, false)) {
                     updateSnapshot {
                         it.copy(
@@ -199,11 +215,12 @@ class LyraLiveService : Service() {
                 }
                 reconnectAttempts.set(0)
                 retriedWithoutAffectiveField = false
+                retriedWithoutTunedVadFields = false
                 val replay = intent.action == ACTION_WAKE
                 sessionJob?.cancel()
                 reconnectJob?.cancel()
                 sessionJob = serviceScope.launch {
-                    startLiveSession(replayPreRoll = replay, useAffectiveField = true)
+                    startLiveSession(replayPreRoll = replay, useAffectiveField = true, useTunedVadFields = true)
                 }
             }
             ACTION_TOGGLE_MUTE -> {
@@ -269,18 +286,15 @@ class LyraLiveService : Service() {
                     ) {
                         reconnectAttempts.set(0)
                         retriedWithoutAffectiveField = false
+                        retriedWithoutTunedVadFields = false
                         sessionJob?.cancel()
                         reconnectJob?.cancel()
                         sessionJob = serviceScope.launch {
-                            startLiveSession(replayPreRoll = false, useAffectiveField = true)
+                            startLiveSession(replayPreRoll = false, useAffectiveField = true, useTunedVadFields = true)
                         }
                     }
                 } else {
-                    val app = (application as LyraApplication).container
-                    serviceScope.launch {
-                        val prefs = app.prefsRepo.getSnapshot()
-                        lastManualMode = prefs.manualMicMode || prefs.pauseAfterSpeak == PauseAfterSpeak.OFF
-                    }
+                    lastManualMode = false
                 }
             }
             ACTION_SLEEP -> {
@@ -312,7 +326,11 @@ class LyraLiveService : Service() {
         }.getOrDefault(false)
     }
 
-    private suspend fun startLiveSession(replayPreRoll: Boolean, useAffectiveField: Boolean) {
+    private suspend fun startLiveSession(
+        replayPreRoll: Boolean,
+        useAffectiveField: Boolean,
+        useTunedVadFields: Boolean = true
+    ) {
         val app = (application as LyraApplication).container
         val apiKey = app.apiKeyStore.getGeminiKey().orEmpty()
         if (apiKey.isBlank()) {
@@ -329,7 +347,8 @@ class LyraLiveService : Service() {
         }
 
         val prefs = app.prefsRepo.getSnapshot()
-        lastManualMode = prefs.manualMicMode || prefs.pauseAfterSpeak == PauseAfterSpeak.OFF
+        // Always run hands-free continuous auto-VAD streaming in Live Voice.
+        lastManualMode = false
         intentionalSleepOrStop = false
         pttTalking = false
         acquireWakeLock()
@@ -416,21 +435,16 @@ class LyraLiveService : Service() {
                     onMicPcmChunk = { bytes, _, _, amp, isSpeech ->
                         if (_snapshot.value.state != LiveVoiceState.SLEEPING) {
                             if (bytes.isEmpty()) {
-                                if (wasSendingSpeech.getAndSet(false) && !lastManualMode) {
+                                if (wasSendingSpeech.getAndSet(false)) {
                                     liveClient.sendAudioStreamEnd()
                                 }
                             } else {
-                                // Gate uplink during silence in auto-VAD mode or when PTT isn't held
-                                val allowSend = if (lastManualMode) pttTalking else isSpeech
-                                if (allowSend) {
-                                    wasSendingSpeech.set(true)
-                                    liveClient.sendPcm16k(bytes, hasSpeech = isSpeech)
-                                } else if (!lastManualMode && wasSendingSpeech.getAndSet(false)) {
-                                    // Flush server-side automatic VAD immediately when user stops speaking
-                                    liveClient.sendAudioStreamEnd()
-                                }
+                                // Continuous 16 kHz PCM stream with server-side tuned VAD:
+                                // never drop quiet Hinglish/Hindi speech starts with a local RMS gate.
+                                wasSendingSpeech.set(true)
+                                liveClient.sendPcm16k(bytes, hasSpeech = isSpeech)
                                 if (_snapshot.value.state == LiveVoiceState.LISTENING) {
-                                    updateSnapshot { it.copy(amplitude = if (allowSend) amp else amp * 0.25f) }
+                                    updateSnapshot { it.copy(amplitude = amp) }
                                     updateOverlayThrottled(LiveVoiceState.LISTENING, amp)
                                 }
                             }
@@ -467,14 +481,13 @@ class LyraLiveService : Service() {
                     if (preRoll.isNotEmpty()) liveClient.sendPcm16k(preRoll)
                 }
 
-                val modeHint = if (lastManualMode) " · PTT" else " · Unified"
                 app.unifiedBrain.onLiveConnected(modelId, resolution.rttMs)
                 updateSnapshot {
                     it.copy(
                         state = LiveVoiceState.LISTENING,
                         activeModelId = modelId,
                         sessionResumable = liveClient.hasResumptionHandle(),
-                        statusDetail = "Sun rahi hoon ($modelId · ${resolution.rttMs}ms$modeHint)..."
+                        statusDetail = "Sun rahi hoon ($modelId · ${resolution.rttMs}ms · Live)"
                     )
                 }
                 serviceScope.launch {
@@ -571,13 +584,37 @@ class LyraLiveService : Service() {
                 if (intentionalSleepOrStop) return
 
                 // Automatic fallback if model rejects `enableAffectiveDialog` field with 1007
-                if (closeCode == 1007 && useAffectiveField && !retriedWithoutAffectiveField) {
+                val lowerReason = reason.lowercase()
+                val looksAffectiveReject = lowerReason.contains("emotion") || lowerReason.contains("affective")
+                if (closeCode == 1007 && (looksAffectiveReject || (useAffectiveField && !retriedWithoutAffectiveField))) {
                     retriedWithoutAffectiveField = true
                     GeminiLiveClient.markAffectiveUnsupported(modelId)
+                    persistUnsupportedAffectiveModel(modelId)
                     liveClient.clearResumptionHandle()
-                    VoiceDiagnosticsLog.warn("Service", "Model '$modelId' rejected enableAffectiveDialog — retrying with prompt tone only")
+                    VoiceDiagnosticsLog.warn("Service", "Model '$modelId' rejected enableAffectiveDialog — cached & retrying with prompt tone only")
                     serviceScope.launch {
-                        startLiveSession(replayPreRoll = false, useAffectiveField = false)
+                        startLiveSession(
+                            replayPreRoll = false,
+                            useAffectiveField = false,
+                            useTunedVadFields = !retriedWithoutTunedVadFields
+                        )
+                    }
+                    return
+                }
+
+                // Automatic fallback if a Live model rejects tuned VAD sensitivity/prefixPadding fields
+                if (closeCode == 1007 && useTunedVadFields && !retriedWithoutTunedVadFields) {
+                    retriedWithoutTunedVadFields = true
+                    GeminiLiveClient.markTunedVadUnsupported(modelId)
+                    persistUnsupportedTunedVadModel(modelId)
+                    liveClient.clearResumptionHandle()
+                    VoiceDiagnosticsLog.warn("Service", "Model '$modelId' rejected tuned VAD fields — retrying with standard VAD")
+                    serviceScope.launch {
+                        startLiveSession(
+                            replayPreRoll = false,
+                            useAffectiveField = !retriedWithoutAffectiveField,
+                            useTunedVadFields = false
+                        )
                     }
                     return
                 }
@@ -620,10 +657,11 @@ class LyraLiveService : Service() {
             }
         }
 
-        val effectivePause = if (prefs.manualMicMode) PauseAfterSpeak.OFF else prefs.pauseAfterSpeak
+        val effectivePause = if (prefs.pauseAfterSpeak == PauseAfterSpeak.OFF) PauseAfterSpeak.AUTO else prefs.pauseAfterSpeak
         val allowAffectiveField = prefs.affectiveVoice &&
             useAffectiveField &&
             !GeminiLiveClient.isAffectiveUnsupported(modelId)
+        val allowTunedVad = useTunedVadFields && !GeminiLiveClient.isTunedVadUnsupported(modelId)
         activeLiveClient = liveClient
         liveClient.connect(
             scope = serviceScope,
@@ -636,6 +674,7 @@ class LyraLiveService : Service() {
             callbacks = callbacks,
             affectiveVoice = prefs.affectiveVoice,
             includeAffectiveField = allowAffectiveField,
+            includeTunedVadFields = allowTunedVad,
             useSessionResumption = true,
             apiVersion = apiVersion
         )
@@ -646,7 +685,11 @@ class LyraLiveService : Service() {
         reconnectJob = serviceScope.launch {
             delay(delayMs)
             if (!intentionalSleepOrStop && _snapshot.value.isServiceRunning) {
-                startLiveSession(replayPreRoll = replayPreRoll, useAffectiveField = !retriedWithoutAffectiveField)
+                startLiveSession(
+                    replayPreRoll = replayPreRoll,
+                    useAffectiveField = !retriedWithoutAffectiveField,
+                    useTunedVadFields = !retriedWithoutTunedVadFields
+                )
             }
         }
     }
@@ -697,9 +740,39 @@ class LyraLiveService : Service() {
             isServiceRunning = false,
             state = LiveVoiceState.IDLE,
             muted = false,
-            statusDetail = "Mic mute hai — unmute ya live tap karo",
+            statusDetail = "Live Voice band hai",
             overlayPermissionGranted = overlayController.canDrawOverlay()
         )
+    }
+
+    private fun hydrateUnsupportedModelCaps() {
+        runCatching {
+            val sp = getSharedPreferences(CAPS_PREFS_NAME, Context.MODE_PRIVATE)
+            sp.getStringSet(KEY_UNSUPPORTED_AFFECTIVE, emptySet()).orEmpty().forEach {
+                GeminiLiveClient.markAffectiveUnsupported(it)
+            }
+            sp.getStringSet(KEY_UNSUPPORTED_TUNED_VAD, emptySet()).orEmpty().forEach {
+                GeminiLiveClient.markTunedVadUnsupported(it)
+            }
+        }
+    }
+
+    private fun persistUnsupportedAffectiveModel(modelId: String) {
+        runCatching {
+            val sp = getSharedPreferences(CAPS_PREFS_NAME, Context.MODE_PRIVATE)
+            val updated = sp.getStringSet(KEY_UNSUPPORTED_AFFECTIVE, emptySet()).orEmpty().toMutableSet()
+            updated.add(modelId.trim().lowercase())
+            sp.edit().putStringSet(KEY_UNSUPPORTED_AFFECTIVE, updated).apply()
+        }
+    }
+
+    private fun persistUnsupportedTunedVadModel(modelId: String) {
+        runCatching {
+            val sp = getSharedPreferences(CAPS_PREFS_NAME, Context.MODE_PRIVATE)
+            val updated = sp.getStringSet(KEY_UNSUPPORTED_TUNED_VAD, emptySet()).orEmpty().toMutableSet()
+            updated.add(modelId.trim().lowercase())
+            sp.edit().putStringSet(KEY_UNSUPPORTED_TUNED_VAD, updated).apply()
+        }
     }
 
     private fun registerScreenReceiver() {
@@ -792,13 +865,12 @@ class LyraLiveService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val mutePi = serviceActionPendingIntent(ACTION_TOGGLE_MUTE, 1, foreground = false)
-        val wakePi = serviceActionPendingIntent(ACTION_WAKE, 2, foreground = true)
         val stopPi = serviceActionPendingIntent(ACTION_STOP, 3, foreground = false)
 
         val statusTitle = when {
-            muted -> "LYRA · Muted"
-            else -> "LYRA · ${state.label}"
+            muted -> "LYRA · Background Mic Paused"
+            state == LiveVoiceState.IDLE -> "LYRA · Live Voice"
+            else -> "LYRA · ${state.label} (Background Mic)"
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -810,8 +882,6 @@ class LyraLiveService : Service() {
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
-            .addAction(0, if (muted) "Unmute" else "Mute", mutePi)
-            .addAction(0, if (state == LiveVoiceState.ERROR) "Retry" else "Wake", wakePi)
             .addAction(0, "Stop", stopPi)
             .build()
     }
@@ -861,7 +931,12 @@ class LyraLiveService : Service() {
         private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L
         private const val MAX_RECONNECT_ATTEMPTS = 4
 
+        private const val CAPS_PREFS_NAME = "lyra_live_caps"
+        private const val KEY_UNSUPPORTED_AFFECTIVE = "unsupported_affective_models"
+        private const val KEY_UNSUPPORTED_TUNED_VAD = "unsupported_tuned_vad_models"
+
         const val ACTION_START = "com.lyra.ai.live.START"
+        const val ACTION_START_IF_IDLE = "com.lyra.ai.live.START_IF_IDLE"
         const val ACTION_WAKE = "com.lyra.ai.live.WAKE"
         const val ACTION_TOGGLE_MUTE = "com.lyra.ai.live.MUTE"
         const val ACTION_PTT_START = "com.lyra.ai.live.PTT_START"
@@ -924,10 +999,14 @@ class LyraLiveService : Service() {
             runCatching { context.startService(intent) }
         }
 
+        fun sendActionIfIdle(context: Context) {
+            sendAction(context, ACTION_START_IF_IDLE)
+        }
+
         fun sendAction(context: Context, action: String) {
             val intent = Intent(context, LyraLiveService::class.java).apply { this.action = action }
             runCatching {
-                if (action == ACTION_START || action == ACTION_WAKE) {
+                if (action == ACTION_START || action == ACTION_WAKE || action == ACTION_START_IF_IDLE) {
                     ContextCompat.startForegroundService(context, intent)
                 } else {
                     context.startService(intent)
@@ -937,7 +1016,7 @@ class LyraLiveService : Service() {
                 _snapshot.update {
                     it.copy(
                         state = LiveVoiceState.ERROR,
-                        statusDetail = "Background voice start blocked: ${err.message ?: "App open karke Start dabao."}"
+                        statusDetail = "Background voice start blocked: ${err.message ?: "App open karke Live Voice dabao."}"
                     )
                 }
             }

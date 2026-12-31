@@ -42,9 +42,6 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.Cameraswitch
-import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.MicOff
-import androidx.compose.material.icons.rounded.NightsStay
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
@@ -83,7 +80,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lyra.ai.core.data.LyraLanguage
-import com.lyra.ai.core.data.PauseAfterSpeak
 import com.lyra.ai.core.voice.LiveVoiceState
 import com.lyra.ai.core.voice.LyraLiveService
 import com.lyra.ai.ui.components.LyraOrb
@@ -132,6 +128,8 @@ fun CallingScreen(
         )
     }
     var permissionMessage by remember { mutableStateOf<String?>(null) }
+    var endingSession by remember { mutableStateOf(false) }
+    var autoConnectTriggered by remember { mutableStateOf(false) }
 
     val frameExecutor = remember { Executors.newSingleThreadExecutor() }
     val lastFrameSentMs = remember { AtomicLong(0L) }
@@ -243,22 +241,15 @@ fun CallingScreen(
         onPauseOrDispose {}
     }
 
-    val startOrWakeVoice = {
-        val action = when (liveSnapshot.state) {
-            LiveVoiceState.SLEEPING -> LyraLiveService.ACTION_WAKE
-            LiveVoiceState.IDLE, LiveVoiceState.ERROR -> LyraLiveService.ACTION_START
-            else -> LyraLiveService.ACTION_SLEEP
-        }
-        LyraLiveService.sendAction(context, action)
-    }
-
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasMicPermission = granted
         if (granted) {
             permissionMessage = null
-            LyraLiveService.sendAction(context, LyraLiveService.ACTION_START)
+            if (!endingSession) {
+                LyraLiveService.sendActionIfIdle(context)
+            }
         } else {
             permissionMessage = "Live voice ke liye Microphone permission zaroori hai."
         }
@@ -272,6 +263,18 @@ fun CallingScreen(
             liveCameraOn = true
         } else {
             permissionMessage = "Live frame ke liye Camera permission zaroori hai."
+        }
+    }
+
+    // Instant hands-free auto-connect when entering Live Voice (keeps active background session untouched).
+    LaunchedEffect(Unit) {
+        if (!autoConnectTriggered && !endingSession) {
+            autoConnectTriggered = true
+            if (hasMicPermission) {
+                LyraLiveService.sendActionIfIdle(context)
+            } else {
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
         }
     }
 
@@ -458,17 +461,15 @@ fun CallingScreen(
             ) {
                 Box(modifier = Modifier.scale(activeScale)) {
                     LyraOrb(
-                        size = if (liveCameraOn) 150.dp else 220.dp,
+                        size = if (liveCameraOn) 150.dp else 230.dp,
                         isBurst = liveSnapshot.state in setOf(
+                            LiveVoiceState.CONNECTING,
                             LiveVoiceState.LISTENING,
                             LiveVoiceState.SPEAKING,
                             LiveVoiceState.THINKING
-                        ) && !liveSnapshot.muted,
-                        contentDescription = "LYRA Live Voice Orb",
-                        onClick = {
-                            if (!hasMicPermission) micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            else startOrWakeVoice()
-                        },
+                        ),
+                        contentDescription = "LYRA Live Voice status orb",
+                        onClick = {},
                         modifier = Modifier.testTag("calling_orb")
                     )
                 }
@@ -482,6 +483,21 @@ fun CallingScreen(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
+
+                if (liveSnapshot.lastUserTranscript.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    NeumorphicCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 16.dp, contentPadding = 10.dp) {
+                        Text(
+                            text = "You: ${liveSnapshot.lastUserTranscript}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.cyanGlow,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth(),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
 
                 if (liveSnapshot.lastTranscript.isNotBlank()) {
                     Spacer(modifier = Modifier.height(8.dp))
@@ -498,35 +514,35 @@ fun CallingScreen(
                     }
                 }
 
-                if (liveSnapshot.state == LiveVoiceState.ERROR) {
+                if (!hasMicPermission) {
                     Spacer(modifier = Modifier.height(10.dp))
                     OutlinedNeumorphicButton(
-                        text = "Voice Engine check karo",
-                        onClick = onOpenVoiceEngine,
-                        testTag = "calling_error_open_voice_engine"
+                        text = "Mic permission allow karo",
+                        onClick = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                        testTag = "calling_grant_mic_button"
                     )
                 }
 
-                val isManualTurnMode = settingsState.prefs.manualMicMode ||
-                    settingsState.prefs.pauseAfterSpeak == PauseAfterSpeak.OFF
-                val canSendPttTurn = liveSnapshot.state in setOf(
-                    LiveVoiceState.LISTENING,
-                    LiveVoiceState.SPEAKING
-                )
-                if (isManualTurnMode && canSendPttTurn) {
+                if (liveSnapshot.state == LiveVoiceState.ERROR) {
                     Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedNeumorphicButton(
-                        text = if (liveSnapshot.pttActive) "End Turn (Bhej do)" else "Speak (Push-to-Talk)",
-                        leadingIcon = if (liveSnapshot.pttActive) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                        onClick = {
-                            LyraLiveService.sendAction(
-                                context,
-                                if (liveSnapshot.pttActive) LyraLiveService.ACTION_PTT_END
-                                else LyraLiveService.ACTION_PTT_START
-                            )
-                        },
-                        testTag = "calling_ptt_turn_button"
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedNeumorphicButton(
+                            text = "Reconnect karo",
+                            onClick = {
+                                if (!hasMicPermission) {
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                } else {
+                                    LyraLiveService.sendAction(context, LyraLiveService.ACTION_START)
+                                }
+                            },
+                            testTag = "calling_error_reconnect_button"
+                        )
+                        OutlinedNeumorphicButton(
+                            text = "Voice Engine",
+                            onClick = onOpenVoiceEngine,
+                            testTag = "calling_error_open_voice_engine"
+                        )
+                    }
                 }
             }
 
@@ -568,34 +584,12 @@ fun CallingScreen(
                 }
             }
 
-            // Controls: Mute, Live Camera, Start/Wake/Sleep, End
+            // Minimal hands-free controls: Optional Camera toggle + End (no Start / Mute / PTT)
             Row(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 22.dp, top = 6.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 26.dp, top = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(28.dp, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val isAwake = liveSnapshot.state in setOf(
-                    LiveVoiceState.CONNECTING,
-                    LiveVoiceState.LISTENING,
-                    LiveVoiceState.THINKING,
-                    LiveVoiceState.SPEAKING
-                )
-
-                CallControlCircle(
-                    icon = if (liveSnapshot.muted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                    label = if (liveSnapshot.muted) "Unmute" else "Mute",
-                    contentDescription = if (liveSnapshot.muted) "Unmute microphone" else "Mute microphone",
-                    background = Brush.verticalGradient(
-                        if (liveSnapshot.muted) listOf(palette.yellowBadge, Color(0xFFD99500))
-                        else listOf(palette.cardSurface, palette.insetCircle)
-                    ),
-                    iconTint = if (liveSnapshot.muted) Color.Black else palette.textPrimary,
-                    sizeDp = 56,
-                    enabled = liveSnapshot.isServiceRunning,
-                    testTag = "calling_mute_button",
-                    onClick = { LyraLiveService.sendAction(context, LyraLiveService.ACTION_TOGGLE_MUTE) }
-                )
-
                 CallControlCircle(
                     icon = if (liveCameraOn) Icons.Rounded.Videocam else Icons.Rounded.VideocamOff,
                     label = if (liveCameraOn) "Cam On" else "Camera",
@@ -605,7 +599,7 @@ fun CallingScreen(
                         else listOf(palette.cardSurface, palette.insetCircle)
                     ),
                     iconTint = if (liveCameraOn) Color.White else palette.textPrimary,
-                    sizeDp = 56,
+                    sizeDp = 58,
                     testTag = "calling_camera_toggle_button",
                     onClick = {
                         if (!hasCameraPermission) {
@@ -617,34 +611,17 @@ fun CallingScreen(
                 )
 
                 CallControlCircle(
-                    icon = if (isAwake) Icons.Rounded.NightsStay else Icons.Rounded.Mic,
-                    label = when (liveSnapshot.state) {
-                        LiveVoiceState.SLEEPING -> "Wake"
-                        LiveVoiceState.IDLE, LiveVoiceState.ERROR -> "Start"
-                        else -> "Sleep"
-                    },
-                    contentDescription = "Start, wake, or sleep live voice",
-                    background = Brush.horizontalGradient(listOf(palette.accentStart, palette.accentEnd)),
-                    iconTint = Color.White,
-                    sizeDp = 70,
-                    testTag = "calling_primary_mic_button",
-                    onClick = {
-                        if (!hasMicPermission) micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        else startOrWakeVoice()
-                    }
-                )
-
-                CallControlCircle(
                     icon = Icons.Rounded.CallEnd,
                     label = "End",
                     contentDescription = "End live voice session",
                     background = Brush.verticalGradient(listOf(palette.error, Color(0xFFB31B36))),
                     iconTint = Color.White,
-                    sizeDp = 56,
+                    sizeDp = 72,
                     testTag = "calling_end_button",
                     onClick = {
+                        endingSession = true
                         liveCameraOn = false
-                        if (liveSnapshot.isServiceRunning) LyraLiveService.sendAction(context, LyraLiveService.ACTION_STOP)
+                        LyraLiveService.sendAction(context, LyraLiveService.ACTION_STOP)
                         onBack()
                     }
                 )
