@@ -50,7 +50,8 @@ enum class UpdateErrorHint {
     NONE,
     CONFIGURE_SOURCE,
     RETRY,
-    CHECK_NETWORK
+    CHECK_NETWORK,
+    WIFI_ONLY
 }
 
 sealed class UpdateUiState {

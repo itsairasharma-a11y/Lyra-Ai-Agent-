@@ -26,7 +26,18 @@ object UpdateParserAndVerifier {
         return "${clean.take(4)}:${clean.substring(4, 8)}…${clean.takeLast(4)}"
     }
 
-    fun isValidGithubRepo(repo: String): Boolean = REPO_REGEX.matches(repo.trim())
+    fun normalizeGithubRepo(raw: String): String {
+        return raw.trim()
+            .removePrefix("https://github.com/")
+            .removePrefix("http://github.com/")
+            .removePrefix("github.com/")
+            .trim('/')
+            .removeSuffix(".git")
+            .trim('/')
+            .trim()
+    }
+
+    fun isValidGithubRepo(repo: String): Boolean = REPO_REGEX.matches(normalizeGithubRepo(repo))
 
     fun isValidHttpsUrl(url: String): Boolean {
         val clean = url.trim()
@@ -107,9 +118,14 @@ object UpdateParserAndVerifier {
 
     /**
      * Parses a GitHub Releases `/releases/latest` JSON object when `update.json`
-     * is absent on an older release. Picks release APK first if present, else debug APK.
+     * is absent on an older release. Matches installed build channel (debug/release)
+     * first to avoid false signing-key mismatches when both APKs are attached.
      */
-    fun parseGithubReleaseFallbackJson(rawJson: String, installedCertHex: String = ""): Result<UpdateManifest> = runCatching {
+    fun parseGithubReleaseFallbackJson(
+        rawJson: String,
+        installedCertHex: String = "",
+        preferDebugChannel: Boolean = false
+    ): Result<UpdateManifest> = runCatching {
         val obj = JSONObject(rawJson)
         val tagName = obj.optString("tag_name", "").trim()
         val body = obj.optString("body", "").trim()
@@ -125,9 +141,11 @@ object UpdateParserAndVerifier {
             val a = assets.optJSONObject(i) ?: continue
             val name = a.optString("name", "")
             val url = a.optString("browser_download_url", "")
-            if (name.equals("update.json", ignoreCase = true) && isValidHttpsUrl(url)) {
-                manifestAssetUrl = url
-            } else if (name.endsWith(".apk", ignoreCase = true) && isValidHttpsUrl(url)) {
+            val apiUrl = a.optString("url", "")
+            val hasValidUrl = isValidHttpsUrl(url) || isValidHttpsUrl(apiUrl)
+            if (name.equals("update.json", ignoreCase = true) && hasValidUrl) {
+                manifestAssetUrl = url.ifBlank { apiUrl }
+            } else if (name.endsWith(".apk", ignoreCase = true) && hasValidUrl) {
                 when {
                     name.contains("-release", ignoreCase = true) -> releaseAsset = a
                     name.contains("-debug", ignoreCase = true) -> debugAsset = a
@@ -136,8 +154,11 @@ object UpdateParserAndVerifier {
             }
         }
 
-        val chosen = releaseAsset ?: debugAsset ?: fallbackApk
-            ?: error("Release me koi APK asset nahi mila. (manifestUrl=${manifestAssetUrl.orEmpty()})")
+        val chosen = if (preferDebugChannel) {
+            debugAsset ?: fallbackApk ?: releaseAsset
+        } else {
+            releaseAsset ?: debugAsset ?: fallbackApk
+        } ?: error("Release me koi APK asset nahi mila. (manifestUrl=${manifestAssetUrl.orEmpty()})")
 
         val versionName = tagName.removePrefix("v").removePrefix("V").ifBlank {
             error("Release tag_name invalid hai")
@@ -177,6 +198,44 @@ object UpdateParserAndVerifier {
                     val key = if (preferApiUrl) "url" else "browser_download_url"
                     return a.optString(key, "").takeIf { isValidHttpsUrl(it) }
                 }
+            }
+            null
+        }.getOrNull()
+    }
+
+    fun extractFallbackApkApiUrl(releaseJson: String, preferDebugChannel: Boolean): String? {
+        return runCatching {
+            val assets = JSONObject(releaseJson).optJSONArray("assets") ?: return null
+            var debugUrl: String? = null
+            var releaseUrl: String? = null
+            var otherUrl: String? = null
+            for (i in 0 until assets.length()) {
+                val a = assets.optJSONObject(i) ?: continue
+                val name = a.optString("name", "")
+                if (!name.endsWith(".apk", ignoreCase = true)) continue
+                val apiUrl = a.optString("url", "").takeIf { isValidHttpsUrl(it) } ?: continue
+                when {
+                    name.contains("-debug", ignoreCase = true) -> debugUrl = apiUrl
+                    name.contains("-release", ignoreCase = true) -> releaseUrl = apiUrl
+                    otherUrl == null -> otherUrl = apiUrl
+                }
+            }
+            if (preferDebugChannel) debugUrl ?: otherUrl ?: releaseUrl
+            else releaseUrl ?: debugUrl ?: otherUrl
+        }.getOrNull()
+    }
+
+    fun parseLatestNonDraftReleaseJson(rawListJson: String): String? {
+        return runCatching {
+            val arr = JSONArray(rawListJson)
+            for (i in 0 until arr.length()) {
+                val r = arr.optJSONObject(i) ?: continue
+                if (r.optBoolean("draft", false)) continue
+                val assets = r.optJSONArray("assets") ?: continue
+                val hasApk = (0 until assets.length()).any { idx ->
+                    assets.optJSONObject(idx)?.optString("name", "")?.endsWith(".apk", ignoreCase = true) == true
+                }
+                if (hasApk) return r.toString()
             }
             null
         }.getOrNull()

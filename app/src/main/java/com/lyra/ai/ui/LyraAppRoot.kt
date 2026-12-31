@@ -113,6 +113,7 @@ fun LyraAppRoot(
     val isBusyLiveOrBuild = isLiveActive || codingState.running
     var showUpdateSheet by remember { mutableStateOf(false) }
     var showUpdateSourceDialog by remember { mutableStateOf(false) }
+    var openSheetAfterManualCheck by remember { mutableStateOf(false) }
     val maskedUpdateToken = remember(keyVersion) {
         container.apiKeyStore.getMaskedGithubUpdateToken()
     }
@@ -221,10 +222,23 @@ fun LyraAppRoot(
         }
 
         LaunchedEffect(updateState) {
-            if (updateState is UpdateUiState.ReadyToInstall || updateState is UpdateUiState.NeedsInstallPermission) {
-                if (!isBusyLiveOrBuild) {
-                    showUpdateSheet = true
+            when (updateState) {
+                is UpdateUiState.ReadyToInstall,
+                is UpdateUiState.NeedsInstallPermission -> {
+                    openSheetAfterManualCheck = false
+                    if (!isBusyLiveOrBuild) {
+                        showUpdateSheet = true
+                    }
                 }
+                is UpdateUiState.Available,
+                is UpdateUiState.Error,
+                is UpdateUiState.UpToDate -> {
+                    if (openSheetAfterManualCheck) {
+                        openSheetAfterManualCheck = false
+                        showUpdateSheet = true
+                    }
+                }
+                else -> Unit
             }
         }
 
@@ -605,7 +619,10 @@ fun LyraAppRoot(
                                                         config = updateConfig,
                                                         updateState = updateState,
                                                         maskedToken = maskedUpdateToken,
-                                                        onCheckNow = { container.appUpdateManager.checkForUpdate(manual = true) },
+                                                        onCheckNow = {
+                                                            openSheetAfterManualCheck = true
+                                                            container.appUpdateManager.checkForUpdate(manual = true)
+                                                        },
                                                         onOpenSheet = { showUpdateSheet = true },
                                                         onOpenSourceConfig = { showUpdateSourceDialog = true },
                                                         onToggleAutoCheck = { scope.launch { container.prefsRepo.setUpdateAutoCheck(it) } },
@@ -736,12 +753,35 @@ fun LyraAppRoot(
                             onOpenPermissionSettings = { container.appUpdateManager.openInstallPermissionSettings() },
                             onInstallNow = { apkFile ->
                                 container.appUpdateManager.launchInstall(apkFile)
+                                    .onFailure { err ->
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            err.message ?: "Installer launch fail hua.",
+                                            android.widget.Toast.LENGTH_LONG
+                                        ).show()
+                                    }
                             },
                             onSkipVersion = { code -> container.appUpdateManager.skipVersion(code) },
                             onSnooze = { container.appUpdateManager.snoozeUpdate() },
-                            onRetryCheck = { container.appUpdateManager.checkForUpdate(manual = true) },
+                            onRetryCheck = {
+                                openSheetAfterManualCheck = true
+                                container.appUpdateManager.checkForUpdate(manual = true)
+                            },
                             onOpenSourceConfig = { showUpdateSourceDialog = true },
-                            onDismissError = { container.appUpdateManager.dismissError() }
+                            onDismissError = { container.appUpdateManager.dismissError() },
+                            onDownloadOnMobileData = { manifest ->
+                                container.appUpdateManager.startOrResumeDownload(manifest, bypassWifiOnly = true)
+                            },
+                            onOpenInBrowser = { url ->
+                                container.appUpdateManager.openInBrowser(url)
+                                    .onFailure { err ->
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            err.message ?: "Browser open nahi ho paaya.",
+                                            android.widget.Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                            }
                         )
                     }
 
@@ -751,6 +791,7 @@ fun LyraAppRoot(
                             maskedToken = maskedUpdateToken,
                             onDismiss = { showUpdateSourceDialog = false },
                             onSave = { mode, repo, url, token ->
+                                openSheetAfterManualCheck = true
                                 container.appUpdateManager.saveSourceSettings(mode, repo, url, token)
                             },
                             onClearToken = { container.appUpdateManager.clearGithubToken() }

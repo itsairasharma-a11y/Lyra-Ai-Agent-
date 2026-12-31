@@ -202,7 +202,9 @@ class AppUpdateManager(
                     }
 
                     UpdateSourceMode.PUBLIC_GITHUB, UpdateSourceMode.PRIVATE_GITHUB -> {
-                        val repo = config.githubRepo.trim().ifBlank { UpdateConfig.DEFAULT_GITHUB_REPO }
+                        val repo = UpdateParserAndVerifier.normalizeGithubRepo(
+                            config.githubRepo.ifBlank { UpdateConfig.DEFAULT_GITHUB_REPO }
+                        )
                         require(UpdateParserAndVerifier.isValidGithubRepo(repo)) {
                             "GitHub repo format owner/repo hona chahiye."
                         }
@@ -210,68 +212,107 @@ class AppUpdateManager(
                             error("Private Repo mode ke liye Settings me read-only GitHub token add karo.")
                         }
 
-                        val apiUrl = "https://api.github.com/repos/$repo/releases/latest"
-                        val reqBuilder = Request.Builder()
-                            .url(apiUrl)
-                            .header("Accept", "application/vnd.github+json")
-                            .header("User-Agent", "LYRA-AI-Updater/${installedVersionName}")
-                        if (token.isNotBlank()) {
-                            reqBuilder.header("Authorization", "Bearer $token")
+                        val (releaseJson, etag) = fetchLatestOrFallbackReleaseJson(
+                            repo = repo,
+                            token = token,
+                            lastEtag = if (!manual) config.lastEtag else ""
+                        ) ?: return@runCatching FetchOutcome.NotModified(config.lastEtag)
+
+                        val preferApiAsset = token.isNotBlank()
+                        val preferDebug = BuildConfig.DEBUG
+
+                        // Prefer machine-readable update.json sidecar when present
+                        val manifestUrl = UpdateParserAndVerifier.extractAssetUrlByName(
+                            releaseJson = releaseJson,
+                            assetName = "update.json",
+                            preferApiUrl = preferApiAsset
+                        )
+                        val parsedManifest = if (manifestUrl != null) {
+                            fetchManifestSidecar(manifestUrl, token, preferApiAsset)
+                                .getOrNull()
+                                ?.let { m ->
+                                    if (preferApiAsset) {
+                                        val assetApiUrl = UpdateParserAndVerifier.extractAssetUrlByName(
+                                            releaseJson, m.apkName, preferApiUrl = true
+                                        ) ?: UpdateParserAndVerifier.extractFallbackApkApiUrl(
+                                            releaseJson, preferDebug
+                                        )
+                                        if (assetApiUrl != null) m.copy(apkUrl = assetApiUrl) else m
+                                    } else m
+                                }
+                        } else null
+
+                        val finalManifest = parsedManifest ?: run {
+                            val fallback = UpdateParserAndVerifier.parseGithubReleaseFallbackJson(
+                                rawJson = releaseJson,
+                                installedCertHex = installedCertSha256,
+                                preferDebugChannel = preferDebug
+                            ).getOrThrow()
+                            if (preferApiAsset) {
+                                val assetApiUrl = UpdateParserAndVerifier.extractAssetUrlByName(
+                                    releaseJson, fallback.apkName, preferApiUrl = true
+                                ) ?: UpdateParserAndVerifier.extractFallbackApkApiUrl(
+                                    releaseJson, preferDebug
+                                )
+                                if (assetApiUrl != null) fallback.copy(apkUrl = assetApiUrl) else fallback
+                            } else fallback
                         }
-                        if (!manual && config.lastEtag.isNotBlank()) {
-                            reqBuilder.header("If-None-Match", config.lastEtag)
-                        }
-
-                        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                            if (resp.code == 304) return@runCatching FetchOutcome.NotModified(resp.header("ETag"))
-                            when (resp.code) {
-                                401 -> error("GitHub token invalid ya expired hai (HTTP 401). Naya read-only token save karo.")
-                                403 -> error("GitHub API rate limit ya access denied (HTTP 403). Private repo ho toh token check karo.")
-                                404 -> error("Release nahi mila (HTTP 404). Ya toh repo private hai (token add karo) ya koi Release published nahi hai.")
-                            }
-                            if (!resp.isSuccessful) error("GitHub API error (HTTP ${resp.code}).")
-
-                            val releaseJson = resp.body?.string().orEmpty()
-                            val etag = resp.header("ETag")
-                            val preferApiAsset = token.isNotBlank()
-
-                            // Prefer machine-readable update.json sidecar when present
-                            val manifestUrl = UpdateParserAndVerifier.extractAssetUrlByName(
-                                releaseJson = releaseJson,
-                                assetName = "update.json",
-                                preferApiUrl = preferApiAsset
-                            )
-                            val parsedManifest = if (manifestUrl != null) {
-                                fetchManifestSidecar(manifestUrl, token, preferApiAsset)
-                                    .getOrNull()
-                                    ?.let { m ->
-                                        if (preferApiAsset) {
-                                            val assetApiUrl = UpdateParserAndVerifier.extractAssetUrlByName(
-                                                releaseJson, m.apkName, preferApiUrl = true
-                                            )
-                                            if (assetApiUrl != null) m.copy(apkUrl = assetApiUrl) else m
-                                        } else m
-                                    }
-                            } else null
-
-                            val finalManifest = parsedManifest ?: run {
-                                val fallback = UpdateParserAndVerifier.parseGithubReleaseFallbackJson(
-                                    releaseJson,
-                                    installedCertSha256
-                                ).getOrThrow()
-                                if (preferApiAsset) {
-                                    val assetApiUrl = UpdateParserAndVerifier.extractAssetUrlByName(
-                                        releaseJson, fallback.apkName, preferApiUrl = true
-                                    )
-                                    if (assetApiUrl != null) fallback.copy(apkUrl = assetApiUrl) else fallback
-                                } else fallback
-                            }
-                            FetchOutcome.Found(finalManifest, etag)
-                        }
+                        FetchOutcome.Found(finalManifest, etag)
                     }
                 }
             }
         }
+
+    /**
+     * Fetches `/releases/latest` and falls back to the newest non-draft release
+     * containing an APK if `/releases/latest` returns 404 (e.g., prerelease-only repos).
+     * Returns null when server responds 304 Not Modified.
+     */
+    private fun fetchLatestOrFallbackReleaseJson(
+        repo: String,
+        token: String,
+        lastEtag: String
+    ): Pair<String, String?>? {
+        val latestUrl = "https://api.github.com/repos/$repo/releases/latest"
+        val reqBuilder = Request.Builder()
+            .url(latestUrl)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "LYRA-AI-Updater/${installedVersionName}")
+        if (token.isNotBlank()) {
+            reqBuilder.header("Authorization", "Bearer $token")
+        }
+        if (lastEtag.isNotBlank()) {
+            reqBuilder.header("If-None-Match", lastEtag)
+        }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            if (resp.code == 304) return null
+            when (resp.code) {
+                401 -> error("GitHub token invalid ya expired hai (HTTP 401). Naya read-only token save karo.")
+                403 -> error("GitHub API rate limit ya access denied (HTTP 403). Private repo ho toh token check karo.")
+                404 -> {
+                    val listUrl = "https://api.github.com/repos/$repo/releases?per_page=5"
+                    val listReq = Request.Builder()
+                        .url(listUrl)
+                        .header("Accept", "application/vnd.github+json")
+                        .header("User-Agent", "LYRA-AI-Updater/${installedVersionName}")
+                        .apply { if (token.isNotBlank()) header("Authorization", "Bearer $token") }
+                        .build()
+                    httpClient.newCall(listReq).execute().use { listResp ->
+                        if (listResp.isSuccessful) {
+                            val matched = UpdateParserAndVerifier.parseLatestNonDraftReleaseJson(
+                                listResp.body?.string().orEmpty()
+                            )
+                            if (matched != null) return matched to listResp.header("ETag")
+                        }
+                    }
+                    error("Release nahi mila (HTTP 404). Ya toh repo private hai (token add karo) ya koi Release published nahi hai.")
+                }
+            }
+            if (!resp.isSuccessful) error("GitHub API error (HTTP ${resp.code}).")
+            return resp.body?.string().orEmpty() to resp.header("ETag")
+        }
+    }
 
     private fun fetchManifestSidecar(url: String, token: String, apiAsset: Boolean): Result<UpdateManifest> =
         runCatching {
@@ -305,8 +346,9 @@ class AppUpdateManager(
             if (config.wifiOnly && !bypassWifiOnly && isMeteredConnection()) {
                 _state.value = UpdateUiState.Error(
                     title = "Wi-Fi Only mode ON hai",
-                    message = "Mobile data se download karne ke liye Wi-Fi connect karo ya Settings me 'Wi-Fi Only' off karo.",
-                    hint = UpdateErrorHint.CONFIGURE_SOURCE,
+                    message = "Mobile data se download karne ke liye neeche 'Use Mobile Data' dabao, ya Wi-Fi connect karo.",
+                    hint = UpdateErrorHint.WIFI_ONLY,
+                    retryable = true,
                     manifest = manifest
                 )
                 return@launch
@@ -339,20 +381,23 @@ class AppUpdateManager(
                 apiKeyStore.getGithubUpdateToken().orEmpty()
             } else ""
 
-            val reqBuilder = Request.Builder()
-                .url(manifest.apkUrl)
-                .header("User-Agent", "LYRA-AI-Updater/${installedVersionName}")
-            if (token.isNotBlank()) {
-                reqBuilder.header("Authorization", "Bearer $token")
-                if (manifest.apkUrl.contains("api.github.com")) {
-                    reqBuilder.header("Accept", "application/octet-stream")
+            fun buildDownloadCall(resumeFromBytes: Long): Call {
+                val reqBuilder = Request.Builder()
+                    .url(manifest.apkUrl)
+                    .header("User-Agent", "LYRA-AI-Updater/${installedVersionName}")
+                if (token.isNotBlank()) {
+                    reqBuilder.header("Authorization", "Bearer $token")
+                    if (manifest.apkUrl.contains("api.github.com")) {
+                        reqBuilder.header("Accept", "application/octet-stream")
+                    }
                 }
-            }
-            UpdateParserAndVerifier.buildRangeHeaderValue(existingBytes)?.let { range ->
-                reqBuilder.header("Range", range)
+                UpdateParserAndVerifier.buildRangeHeaderValue(resumeFromBytes)?.let { range ->
+                    reqBuilder.header("Range", range)
+                }
+                return httpClient.newCall(reqBuilder.build())
             }
 
-            val call = httpClient.newCall(reqBuilder.build())
+            var call = buildDownloadCall(existingBytes)
             activeCall = call
 
             try {
@@ -364,17 +409,28 @@ class AppUpdateManager(
                     etaSeconds = 0L
                 )
 
-                call.execute().use { resp ->
-                    if (!resp.isSuccessful && resp.code != 206) {
-                        error("Download failed (HTTP ${resp.code}).")
+                var resp = call.execute()
+                // If partial .part file was stale/past EOF, server replies 416; restart cleanly from 0
+                if (resp.code == 416 && existingBytes > 0L) {
+                    resp.close()
+                    existingBytes = 0L
+                    runCatching { partFile.delete() }
+                    call = buildDownloadCall(0L)
+                    activeCall = call
+                    resp = call.execute()
+                }
+
+                resp.use { activeResp ->
+                    if (!activeResp.isSuccessful && activeResp.code != 206) {
+                        error("Download failed (HTTP ${activeResp.code}).")
                     }
-                    val resumed = resp.code == 206 && existingBytes > 0L
+                    val resumed = activeResp.code == 206 && existingBytes > 0L
                     if (!resumed && existingBytes > 0L) {
                         existingBytes = 0L
                         runCatching { partFile.delete() }
                     }
 
-                    val body = resp.body ?: error("Empty download stream mila.")
+                    val body = activeResp.body ?: error("Empty download stream mila.")
                     val contentLen = body.contentLength()
                     val totalBytes = when {
                         resumed && contentLen > 0L -> existingBytes + contentLen
@@ -426,7 +482,12 @@ class AppUpdateManager(
                 }
 
                 if (finalFile.exists()) runCatching { finalFile.delete() }
-                if (!partFile.renameTo(finalFile)) {
+                val moved = partFile.renameTo(finalFile) || runCatching {
+                    partFile.copyTo(finalFile, overwrite = true)
+                    partFile.delete()
+                    true
+                }.getOrDefault(false)
+                if (!moved) {
                     error("Downloaded file finalize nahi ho paayi.")
                 }
 
@@ -540,7 +601,7 @@ class AppUpdateManager(
         val apkInfo = installBridge.readApkInfo(apkFile)
         val pkgOk = apkInfo != null &&
             apkInfo.packageName == context.packageName &&
-            apkInfo.versionCode.toInt() > installedVersionCode
+            apkInfo.versionCode > installedVersionCode.toLong()
         if (!pkgOk) {
             runCatching { apkFile.delete() }
             notifier.cancel()
@@ -578,7 +639,11 @@ class AppUpdateManager(
             apkCertShort = apkShort,
             computedSha256Short = UpdateParserAndVerifier.shortFingerprint(computedSha),
             failureReason = if (!sigOk) {
-                "Signing key mismatch: installed=$installedCertShort, APK=$apkShort"
+                when {
+                    apkCertHex.isBlank() -> "APK signing certificate read nahi ho paaya."
+                    instCertHex.isBlank() -> "Installed app signing certificate read nahi ho paaya."
+                    else -> "Signing key mismatch: installed=$installedCertShort, APK=$apkShort"
+                }
             } else null
         )
 
@@ -586,8 +651,12 @@ class AppUpdateManager(
             runCatching { apkFile.delete() }
             notifier.cancel()
             _state.value = UpdateUiState.Error(
-                title = "Different signing key detected",
-                message = "Yeh APK alag keystore se sign hua hai (installed: $installedCertShort · APK: $apkShort). Direct update Android block kar dega — GitHub CI me same fixed keystore configure karo.",
+                title = if (apkCertHex.isBlank()) "APK certificate read error" else "Different signing key detected",
+                message = if (apkCertHex.isBlank()) {
+                    "Android is device par downloaded APK ka certificate verify nahi kar paaya. Browser se manual check kar sakte ho."
+                } else {
+                    "Yeh APK alag keystore se sign hua hai (installed: $installedCertShort · APK: $apkShort). Direct in-place update Android block kar dega."
+                },
                 hint = UpdateErrorHint.NONE,
                 retryable = false,
                 manifest = manifest
@@ -617,7 +686,37 @@ class AppUpdateManager(
 
     fun openInstallPermissionSettings() = installBridge.openInstallPermissionSettings()
 
-    fun launchInstall(apkFile: File): Result<Unit> = installBridge.launchSystemInstaller(apkFile)
+    fun launchInstall(apkFile: File): Result<Unit> {
+        val current = _state.value
+        val manifest = when (current) {
+            is UpdateUiState.ReadyToInstall -> current.manifest
+            is UpdateUiState.NeedsInstallPermission -> current.manifest
+            else -> null
+        }
+        if (!installBridge.canRequestPackageInstalls()) {
+            if (current is UpdateUiState.ReadyToInstall) {
+                _state.value = UpdateUiState.NeedsInstallPermission(
+                    manifest = current.manifest,
+                    apkFile = current.apkFile,
+                    report = current.report
+                )
+            }
+            return Result.failure(IllegalStateException("Install unknown apps permission ON karo."))
+        }
+        val result = installBridge.launchSystemInstaller(apkFile)
+        result.onFailure { err ->
+            _state.value = UpdateUiState.Error(
+                title = "Installer open nahi hua",
+                message = err.message ?: "APK installer launch karne me error aaya. Dobara try karo.",
+                hint = UpdateErrorHint.RETRY,
+                retryable = true,
+                manifest = manifest
+            )
+        }
+        return result
+    }
+
+    fun openInBrowser(url: String): Result<Unit> = installBridge.openUrlInBrowser(url)
 
     fun skipVersion(versionCode: Int) {
         scope.launch {
@@ -655,7 +754,9 @@ class AppUpdateManager(
         optionalToken: String?
     ) {
         scope.launch {
-            prefsRepo.setUpdateSource(mode, githubRepo, customUrl)
+            val cleanRepo = UpdateParserAndVerifier.normalizeGithubRepo(githubRepo)
+                .ifBlank { UpdateConfig.DEFAULT_GITHUB_REPO }
+            prefsRepo.setUpdateSource(mode, cleanRepo, customUrl.trim())
             if (optionalToken != null) {
                 apiKeyStore.saveGithubUpdateToken(optionalToken)
             }
@@ -703,5 +804,5 @@ class AppUpdateManager(
 
     private fun getFreeCacheBytes(): Long = runCatching {
         StatFs(updatesDir.absolutePath).availableBytes
-    }.getOrDefault(0L)
+    }.getOrDefault(Long.MAX_VALUE)
 }

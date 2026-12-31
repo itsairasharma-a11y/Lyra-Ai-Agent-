@@ -348,18 +348,45 @@ fun SettingsAppUpdatesSection(
                         updateState is UpdateUiState.Error
 
                     GradientButton(
-                        text = if (hasActionableUpdate) "View Update" else "Check Now",
-                        leadingIcon = if (hasActionableUpdate) Icons.Rounded.Download else Icons.Outlined.Refresh,
+                        text = when (updateState) {
+                            is UpdateUiState.Error -> "Retry Check"
+                            is UpdateUiState.Available,
+                            is UpdateUiState.Downloading,
+                            is UpdateUiState.Paused,
+                            is UpdateUiState.Verifying,
+                            is UpdateUiState.NeedsInstallPermission,
+                            is UpdateUiState.ReadyToInstall -> "View Update"
+                            else -> "Check Now"
+                        },
+                        leadingIcon = when (updateState) {
+                            is UpdateUiState.Error -> Icons.Outlined.Refresh
+                            is UpdateUiState.Available,
+                            is UpdateUiState.Downloading,
+                            is UpdateUiState.Paused,
+                            is UpdateUiState.Verifying,
+                            is UpdateUiState.NeedsInstallPermission,
+                            is UpdateUiState.ReadyToInstall -> Icons.Rounded.Download
+                            else -> Icons.Outlined.Refresh
+                        },
                         enabled = updateState !is UpdateUiState.Checking,
-                        onClick = { if (hasActionableUpdate) onOpenSheet() else onCheckNow() },
+                        onClick = {
+                            if (hasActionableUpdate && updateState !is UpdateUiState.Error) onOpenSheet()
+                            else onCheckNow()
+                        },
                         testTag = "settings_check_updates_button",
                         modifier = Modifier.weight(1f)
                     )
-                    if (hasActionableUpdate) {
+                    if (hasActionableUpdate && updateState !is UpdateUiState.Error) {
                         OutlinedNeumorphicButton(
                             text = "Recheck",
                             onClick = onCheckNow,
                             testTag = "settings_recheck_updates_button"
+                        )
+                    } else if (updateState is UpdateUiState.Error) {
+                        OutlinedNeumorphicButton(
+                            text = "Details",
+                            onClick = onOpenSheet,
+                            testTag = "settings_update_error_details_button"
                         )
                     }
                 }
@@ -401,7 +428,9 @@ fun UpdateBottomSheet(
     onSnooze: () -> Unit,
     onRetryCheck: () -> Unit,
     onOpenSourceConfig: () -> Unit,
-    onDismissError: () -> Unit
+    onDismissError: () -> Unit,
+    onDownloadOnMobileData: (com.lyra.ai.core.update.UpdateManifest) -> Unit = onStartDownload,
+    onOpenInBrowser: (String) -> Unit = {}
 ) {
     val palette = LyraThemeTokens.palette
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -486,13 +515,28 @@ fun UpdateBottomSheet(
                     }
 
                     GradientButton(
-                        text = if (state.preflightSignatureMatch == false) "Download Blocked (Key Mismatch)" else "Update Now",
+                        text = if (state.preflightSignatureMatch == false) "Direct Update Blocked (Key Mismatch)" else "Update Now",
                         leadingIcon = Icons.Rounded.Download,
                         enabled = state.preflightSignatureMatch != false,
                         onClick = { onStartDownload(m) },
                         testTag = "update_sheet_download_button",
                         modifier = Modifier.fillMaxWidth()
                     )
+
+                    if (state.preflightSignatureMatch == false) {
+                        Text(
+                            text = "Agar aap GitHub release build par switch karna chahte ho toh pehle browser se download karo (data backup ke baad purana app uninstall karke install karna hoga).",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textSecondary
+                        )
+                        OutlinedNeumorphicButton(
+                            text = "Open APK in Browser",
+                            leadingIcon = Icons.Outlined.Public,
+                            onClick = { onOpenInBrowser(m.apkUrl) },
+                            modifier = Modifier.fillMaxWidth(),
+                            testTag = "update_sheet_open_browser_button"
+                        )
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -683,7 +727,15 @@ fun UpdateBottomSheet(
                     }
                     Text(state.message, style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (state.hint == UpdateErrorHint.CONFIGURE_SOURCE) {
+                        if (state.hint == UpdateErrorHint.WIFI_ONLY && state.manifest != null) {
+                            GradientButton(
+                                text = "Use Mobile Data",
+                                leadingIcon = Icons.Rounded.Download,
+                                onClick = { onDownloadOnMobileData(state.manifest) },
+                                modifier = Modifier.weight(1f),
+                                testTag = "update_sheet_use_mobile_data_button"
+                            )
+                        } else if (state.hint == UpdateErrorHint.CONFIGURE_SOURCE) {
                             GradientButton(
                                 text = "Configure Source",
                                 onClick = { onDismiss(); onOpenSourceConfig() },
@@ -699,10 +751,56 @@ fun UpdateBottomSheet(
                                 modifier = Modifier.weight(1f),
                                 testTag = "update_sheet_retry_button"
                             )
+                        } else if (state.manifest != null && UpdateParserAndVerifier.isValidHttpsUrl(state.manifest.apkUrl)) {
+                            OutlinedNeumorphicButton(
+                                text = "Open Browser",
+                                leadingIcon = Icons.Outlined.Public,
+                                onClick = { onOpenInBrowser(state.manifest.apkUrl) },
+                                modifier = Modifier.weight(1f),
+                                testTag = "update_sheet_error_browser_button"
+                            )
                         }
                         OutlinedNeumorphicButton(
                             text = "Close",
                             onClick = { onDismissError(); onDismiss() },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                is UpdateUiState.UpToDate -> {
+                    UpdateHeaderPill(
+                        title = "You're Up to Date",
+                        versionJump = "v$installedVersionName",
+                        subtitle = "Build $installedVersionCode · Latest version installed"
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(palette.success.copy(alpha = 0.14f))
+                            .border(1.dp, palette.success.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = palette.success, modifier = Modifier.size(20.dp))
+                        Text(
+                            text = "Koi naya release available nahi hai. Tum already latest LYRA AI build par ho.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textPrimary
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        GradientButton(
+                            text = "Check Again",
+                            leadingIcon = Icons.Outlined.Refresh,
+                            onClick = onRetryCheck,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedNeumorphicButton(
+                            text = "Close",
+                            onClick = onDismiss,
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -853,7 +951,8 @@ fun UpdateSourceConfigDialog(
                     val tokenOverride = if (selectedMode == UpdateSourceMode.PRIVATE_GITHUB && tokenInput.isNotBlank()) {
                         tokenInput.trim()
                     } else null
-                    onSave(selectedMode, repoInput.trim(), customUrlInput.trim(), tokenOverride)
+                    val cleanRepo = UpdateParserAndVerifier.normalizeGithubRepo(repoInput)
+                    onSave(selectedMode, cleanRepo, customUrlInput.trim(), tokenOverride)
                     onDismiss()
                 },
                 modifier = Modifier.testTag("update_source_save_button")

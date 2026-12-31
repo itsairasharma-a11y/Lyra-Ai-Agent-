@@ -1,7 +1,10 @@
 package com.lyra.ai.core.update
 
+import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -24,18 +27,15 @@ class AndroidInstallBridge(private val context: Context) {
                     context.packageName,
                     PackageManager.GET_SIGNING_CERTIFICATES
                 )
-                val signingInfo = info.signingInfo
-                val sigs = if (signingInfo?.hasMultipleSigners() == true) {
-                    signingInfo.apkContentsSigners
-                } else {
-                    signingInfo?.signingCertificateHistory
+                extractCertBytes(info) ?: run {
+                    @Suppress("DEPRECATION")
+                    val legacy = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+                    extractLegacyCertBytes(legacy)
                 }
-                sigs?.firstOrNull()?.toByteArray()
             } else {
                 @Suppress("DEPRECATION")
                 val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
-                @Suppress("DEPRECATION")
-                info.signatures?.firstOrNull()?.toByteArray()
+                extractLegacyCertBytes(info)
             } ?: return ""
             sha256Hex(certBytes)
         }.getOrDefault("")
@@ -51,21 +51,13 @@ class AndroidInstallBridge(private val context: Context) {
     fun readApkInfo(apkFile: File): ApkArchiveInfo? {
         return runCatching {
             val pm = context.packageManager
-            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val primaryFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 PackageManager.GET_SIGNING_CERTIFICATES
             } else {
                 @Suppress("DEPRECATION")
                 PackageManager.GET_SIGNATURES
             }
-            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getPackageArchiveInfo(
-                    apkFile.absolutePath,
-                    PackageManager.PackageInfoFlags.of(flags.toLong())
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
-            } ?: return null
+            val info = readArchivePackageInfo(pm, apkFile.absolutePath, primaryFlags) ?: return null
 
             val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 info.longVersionCode
@@ -74,17 +66,20 @@ class AndroidInstallBridge(private val context: Context) {
                 info.versionCode.toLong()
             }
 
-            val certBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val signingInfo = info.signingInfo
-                val sigs = if (signingInfo?.hasMultipleSigners() == true) {
-                    signingInfo.apkContentsSigners
+            // On some Android 12-16 ROMs, getPackageArchiveInfo with GET_SIGNING_CERTIFICATES
+            // returns null signingInfo; fall back to GET_SIGNATURES so valid updates aren't rejected.
+            val certBytes = extractCertBytes(info) ?: run {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    @Suppress("DEPRECATION")
+                    val legacyInfo = readArchivePackageInfo(
+                        pm,
+                        apkFile.absolutePath,
+                        PackageManager.GET_SIGNATURES
+                    )
+                    legacyInfo?.let(::extractLegacyCertBytes)
                 } else {
-                    signingInfo?.signingCertificateHistory
+                    extractLegacyCertBytes(info)
                 }
-                sigs?.firstOrNull()?.toByteArray()
-            } else {
-                @Suppress("DEPRECATION")
-                info.signatures?.firstOrNull()?.toByteArray()
             }
 
             ApkArchiveInfo(
@@ -96,6 +91,31 @@ class AndroidInstallBridge(private val context: Context) {
         }.getOrNull()
     }
 
+    private fun readArchivePackageInfo(pm: PackageManager, path: String, flags: Int): PackageInfo? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageArchiveInfo(path, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageArchiveInfo(path, flags)
+        }
+    }
+
+    private fun extractCertBytes(info: PackageInfo): ByteArray? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return extractLegacyCertBytes(info)
+        val signingInfo = info.signingInfo ?: return null
+        val sigs = if (signingInfo.hasMultipleSigners()) {
+            signingInfo.apkContentsSigners
+        } else {
+            signingInfo.signingCertificateHistory
+        }
+        return sigs?.firstOrNull()?.toByteArray()
+    }
+
+    private fun extractLegacyCertBytes(info: PackageInfo): ByteArray? {
+        @Suppress("DEPRECATION")
+        return info.signatures?.firstOrNull()?.toByteArray()
+    }
+
     fun canRequestPackageInstalls(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             context.packageManager.canRequestPackageInstalls()
@@ -105,7 +125,7 @@ class AndroidInstallBridge(private val context: Context) {
     }
 
     fun openInstallPermissionSettings() {
-        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val primary = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${context.packageName}")
@@ -113,20 +133,66 @@ class AndroidInstallBridge(private val context: Context) {
         } else {
             Intent(Settings.ACTION_SECURITY_SETTINGS)
         }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { context.startActivity(intent) }
+
+        val launched = runCatching { context.startActivity(primary) }.isSuccess
+        if (!launched) {
+            val fallback = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:${context.packageName}")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { context.startActivity(fallback) }
+        }
     }
 
     fun launchSystemInstaller(apkFile: File): Result<Unit> = runCatching {
         require(apkFile.exists() && apkFile.length() > 0L) {
             "Verified APK file nahi mili. Dobara download karo."
         }
+        require(canRequestPackageInstalls()) {
+            "Install unknown apps permission OFF hai. Pehle permission allow karo."
+        }
         val authority = "${context.packageName}.fileprovider"
         val contentUri = FileProvider.getUriForFile(context, authority, apkFile)
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(contentUri, "application/vnd.android.package-archive")
+            clipData = ClipData.newRawUri("LYRA APK Update", contentUri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+        // Grant temporary read permission explicitly to resolved installer packages for OEM reliability
+        val resolved = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.queryIntentActivities(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            }
+        }.getOrDefault(emptyList())
+        resolved.forEach { ri ->
+            runCatching {
+                context.grantUriPermission(
+                    ri.activityInfo.packageName,
+                    contentUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+        }
+        try {
+            context.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            error("Device par APK package installer app nahi mili.")
+        }
+    }
+
+    fun openUrlInBrowser(url: String): Result<Unit> = runCatching {
+        require(UpdateParserAndVerifier.isValidHttpsUrl(url)) {
+            "Invalid download link."
+        }
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url.trim()))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(intent)
     }
 

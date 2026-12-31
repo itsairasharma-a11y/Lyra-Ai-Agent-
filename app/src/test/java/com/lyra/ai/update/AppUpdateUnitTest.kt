@@ -144,4 +144,65 @@ class AppUpdateUnitTest {
         assertFalse(UpdateParserAndVerifier.shouldShowBannerForVersion(snoozed, 116, now))
         assertTrue(UpdateParserAndVerifier.shouldShowBannerForVersion(snoozed, 116, now + 20_000L))
     }
+
+    @Test
+    fun `normalizes full github urls into owner_repo`() {
+        assertEquals(
+            "itsairasharma-a11y/Lyra-Ai-Agent-",
+            UpdateParserAndVerifier.normalizeGithubRepo("https://github.com/itsairasharma-a11y/Lyra-Ai-Agent-.git/")
+        )
+        assertTrue(
+            UpdateParserAndVerifier.isValidGithubRepo("https://github.com/itsairasharma-a11y/Lyra-Ai-Agent-")
+        )
+    }
+
+    @Test
+    fun `fallback release parser matches debug channel for debug builds and skips drafts in list`() {
+        val releaseJson = """
+            {
+              "tag_name": "v1.1.7",
+              "draft": false,
+              "assets": [
+                {
+                  "name": "LYRA-AI-v1.1.7-debug.apk",
+                  "size": 29000000,
+                  "browser_download_url": "https://github.com/org/repo/releases/download/v1.1.7/LYRA-AI-v1.1.7-debug.apk",
+                  "url": "https://api.github.com/repos/org/repo/releases/assets/101"
+                },
+                {
+                  "name": "LYRA-AI-v1.1.7-release.apk",
+                  "size": 27000000,
+                  "browser_download_url": "https://github.com/org/repo/releases/download/v1.1.7/LYRA-AI-v1.1.7-release.apk",
+                  "url": "https://api.github.com/repos/org/repo/releases/assets/102"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val debugManifest = UpdateParserAndVerifier.parseGithubReleaseFallbackJson(
+            rawJson = releaseJson,
+            preferDebugChannel = true
+        ).getOrThrow()
+        assertEquals("debug", debugManifest.channel)
+        assertEquals("LYRA-AI-v1.1.7-debug.apk", debugManifest.apkName)
+
+        assertEquals(
+            "https://api.github.com/repos/org/repo/releases/assets/101",
+            UpdateParserAndVerifier.extractFallbackApkApiUrl(releaseJson, preferDebugChannel = true)
+        )
+        assertEquals(
+            "https://api.github.com/repos/org/repo/releases/assets/102",
+            UpdateParserAndVerifier.extractFallbackApkApiUrl(releaseJson, preferDebugChannel = false)
+        )
+
+        val listJson = """
+            [
+              { "tag_name": "v1.1.8", "draft": true, "assets": [{ "name": "LYRA-AI-v1.1.8-debug.apk" }] },
+              $releaseJson
+            ]
+        """.trimIndent()
+        val chosen = UpdateParserAndVerifier.parseLatestNonDraftReleaseJson(listJson)
+        assertTrue(chosen != null && chosen.contains("v1.1.7"))
+    }
 }
+
