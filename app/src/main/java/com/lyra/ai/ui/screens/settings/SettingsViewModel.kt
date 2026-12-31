@@ -18,6 +18,8 @@ import com.lyra.ai.core.llm.LlmProviderType
 import com.lyra.ai.core.llm.LlmRouter
 import com.lyra.ai.core.brain.BrainChannel
 import com.lyra.ai.core.brain.LyraUnifiedBrain
+import com.lyra.ai.core.brain.UnifiedBrainState
+import com.lyra.ai.core.llm.GeminiClient
 import com.lyra.ai.core.security.ApiKeyStore
 import com.lyra.ai.core.voice.GeminiLiveClient
 import com.lyra.ai.core.voice.VoiceDiagnosticsLog
@@ -54,23 +56,27 @@ class SettingsViewModel(
     private val apiKeyStore: ApiKeyStore,
     private val chatRepo: ChatRepository,
     private val llmRouter: LlmRouter,
-    private val unifiedBrain: LyraUnifiedBrain? = null
+    private val unifiedBrain: LyraUnifiedBrain? = null,
+    private val onLiveConfigChanged: (resetSession: Boolean) -> Unit = {},
+    private val onLanguageChanged: (instruction: String) -> Unit = {}
 ) : ViewModel() {
 
     private val local = MutableStateFlow(SettingsUiState())
+    private val brainStateFlow: StateFlow<UnifiedBrainState> = unifiedBrain?.state
+        ?: MutableStateFlow(UnifiedBrainState(channel = BrainChannel.TEXT))
 
     val uiState: StateFlow<SettingsUiState> = combine(
         prefsRepo.prefsFlow,
         local,
-        apiKeyStore.keyVersion
-    ) { prefs, localState, _ ->
-        val bs = unifiedBrain?.state?.value
+        apiKeyStore.keyVersion,
+        brainStateFlow
+    ) { prefs, localState, _, bs ->
         localState.copy(
             prefs = prefs,
             maskedKey = apiKeyStore.getMaskedProviderKey(prefs.activeProvider.name),
-            unifiedBrainChannel = bs?.channel?.label ?: BrainChannel.TEXT.label,
-            unifiedLiveSynced = bs?.liveConnected == true,
-            lastLiveRttMs = bs?.lastConnectRttMs ?: 0L
+            unifiedBrainChannel = bs.channel.label,
+            unifiedLiveSynced = bs.liveConnected,
+            lastLiveRttMs = bs.lastConnectRttMs
         )
     }.stateIn(
         scope = viewModelScope,
@@ -80,10 +86,19 @@ class SettingsViewModel(
         )
     )
 
-    fun setUserName(name: String) = viewModelScope.launch { prefsRepo.setUserName(name) }
+    fun setUserName(name: String) = viewModelScope.launch {
+        prefsRepo.setUserName(name)
+        onLiveConfigChanged(true)
+    }
     fun setPreferredMusicApp(pkgOrName: String) = viewModelScope.launch { prefsRepo.setPreferredMusicApp(pkgOrName) }
-    fun setLanguage(lang: LyraLanguage) = viewModelScope.launch { prefsRepo.setLanguage(lang) }
-    fun setPersona(persona: String) = viewModelScope.launch { prefsRepo.setPersona(persona) }
+    fun setLanguage(lang: LyraLanguage) = viewModelScope.launch {
+        prefsRepo.setLanguage(lang)
+        onLanguageChanged(lang.instruction)
+    }
+    fun setPersona(persona: String) = viewModelScope.launch {
+        prefsRepo.setPersona(persona)
+        onLiveConfigChanged(true)
+    }
     fun setThemeMode(mode: ThemeMode) = viewModelScope.launch { prefsRepo.setThemeMode(mode) }
     fun setVoicePreset(preset: VoicePreset) = viewModelScope.launch {
         prefsRepo.setVoicePreset(preset)
@@ -93,28 +108,53 @@ class SettingsViewModel(
             VoicePreset.MIND -> VoiceStylePreset.SMART
         }
         prefsRepo.setVoiceStyle(recommendedStyle)
+        onLiveConfigChanged(true)
     }
     fun setLiveVoiceModelId(modelId: String) = viewModelScope.launch {
-        prefsRepo.setLiveVoiceModelId(modelId)
-        val label = GeminiLiveClient.LIVE_VOICE_MODELS.firstOrNull { it.id == modelId }?.label ?: modelId
-        local.update { it.copy(statusMessage = "Live voice model set: $label", keyTestOk = true) }
+        val clean = modelId.trim().removePrefix("models/").ifBlank { GeminiLiveClient.DEFAULT_LIVE_MODEL }
+        prefsRepo.setLiveVoiceModelId(clean)
+        GeminiLiveClient.clearCachedLiveModel()
+        val label = GeminiLiveClient.LIVE_VOICE_MODELS.firstOrNull { it.id == clean }?.label ?: clean
+        local.update {
+            it.copy(
+                statusMessage = "Live voice model set: $label",
+                keyTestOk = true,
+                liveWsTestOk = null,
+                liveWsStatus = null
+            )
+        }
+        onLiveConfigChanged(true)
     }
-    fun setVoiceName(name: String) = viewModelScope.launch { prefsRepo.setVoiceName(name) }
-    fun setVoiceStyle(style: VoiceStylePreset) = viewModelScope.launch { prefsRepo.setVoiceStyle(style) }
-    fun setPauseAfterSpeak(pause: PauseAfterSpeak) = viewModelScope.launch { prefsRepo.setPauseAfterSpeak(pause) }
+    fun setVoiceName(name: String) = viewModelScope.launch {
+        prefsRepo.setVoiceName(name)
+        onLiveConfigChanged(true)
+    }
+    fun setVoiceStyle(style: VoiceStylePreset) = viewModelScope.launch {
+        prefsRepo.setVoiceStyle(style)
+        onLiveConfigChanged(true)
+    }
+    fun setPauseAfterSpeak(pause: PauseAfterSpeak) = viewModelScope.launch {
+        prefsRepo.setPauseAfterSpeak(pause)
+        onLiveConfigChanged(true)
+    }
     fun setSpeakingSpeed(speed: Float) = viewModelScope.launch {
         prefsRepo.setSpeakingSpeed(speed.coerceIn(0.7f, 1.4f))
+        onLiveConfigChanged(true)
     }
     fun setManualMicMode(enabled: Boolean) = viewModelScope.launch {
         prefsRepo.setManualMicMode(enabled)
         VoiceDiagnosticsLog.info("Settings", "Manual mic / PTT mode = $enabled")
+        onLiveConfigChanged(true)
     }
     fun clearVoiceDiagnostics() {
         VoiceDiagnosticsLog.clear()
     }
     suspend fun getGeminiKeyForPreview(): String = apiKeyStore.getGeminiKey().orEmpty()
     fun markOverlayTipShown() = viewModelScope.launch { prefsRepo.setOverlayTipShown(true) }
-    fun setAffectiveVoice(enabled: Boolean) = viewModelScope.launch { prefsRepo.setAffectiveVoice(enabled) }
+    fun setAffectiveVoice(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setAffectiveVoice(enabled)
+        onLiveConfigChanged(true)
+    }
     fun setThinkingMode(enabled: Boolean) = viewModelScope.launch { prefsRepo.setThinkingMode(enabled) }
     fun setCustomBaseUrl(url: String) = viewModelScope.launch { prefsRepo.setCustomBaseUrl(url) }
     fun setToolCategoryEnabled(cat: String, enabled: Boolean) =
@@ -155,12 +195,25 @@ class SettingsViewModel(
         }
     }
 
-    fun setModelForActiveProvider(modelId: String) {
+    fun setModelForActiveProvider(modelId: String, customBaseUrlOverride: String? = null) {
+        val raw = modelId.trim()
+        if (raw.isEmpty()) {
+            local.update { it.copy(statusMessage = "Model ID khaali nahi ho sakta.", keyTestOk = false) }
+            return
+        }
         viewModelScope.launch {
             val active = prefsRepo.getSnapshot().activeProvider
-            prefsRepo.setModelForProvider(active, modelId)
+            val clean = if (active == LlmProviderType.GEMINI) {
+                GeminiClient.normalizeGeminiModel(raw)
+            } else {
+                raw
+            }
+            if (active == LlmProviderType.CUSTOM && customBaseUrlOverride != null) {
+                prefsRepo.setCustomBaseUrl(customBaseUrlOverride)
+            }
+            prefsRepo.setModelForProvider(active, clean)
             local.update {
-                it.copy(statusMessage = "${active.label} model set: ${modelId.trim()}", keyTestOk = true)
+                it.copy(statusMessage = "${active.label} model set: $clean", keyTestOk = true)
             }
         }
     }
@@ -179,12 +232,19 @@ class SettingsViewModel(
             val active = prefsRepo.getSnapshot().activeProvider
             apiKeyStore.saveProviderKeyResult(active.name, clean).fold(
                 onSuccess = { masked ->
+                    if (active == LlmProviderType.GEMINI) {
+                        GeminiClient.clearCooldowns()
+                        GeminiLiveClient.clearCachedLiveModel()
+                        onLiveConfigChanged(true)
+                    }
                     local.update {
                         it.copy(
                             isBusy = false,
                             maskedKey = masked.ifBlank { null },
                             statusMessage = "${active.label} key successfully save ho gayi ($masked).",
-                            keyTestOk = true
+                            keyTestOk = true,
+                            liveWsTestOk = if (active == LlmProviderType.GEMINI) null else it.liveWsTestOk,
+                            liveWsStatus = if (active == LlmProviderType.GEMINI) null else it.liveWsStatus
                         )
                     }
                     onSaved?.invoke()
@@ -208,8 +268,20 @@ class SettingsViewModel(
             val active = prefs.activeProvider
             val keyToUse = rawKeyOverride?.trim()?.takeIf { it.isNotEmpty() }
                 ?: apiKeyStore.getProviderKey(active.name).orEmpty()
+            if (keyToUse.isEmpty()) {
+                local.update {
+                    it.copy(isBusy = false, statusMessage = "Pehle ${active.label} API key daalo.", keyTestOk = false)
+                }
+                return@launch
+            }
             val modelToUse = modelOverride?.trim()?.takeIf { it.isNotEmpty() } ?: prefs.modelFor(active)
             val baseUrl = baseUrlOverride?.trim()?.takeIf { it.isNotEmpty() } ?: prefs.customBaseUrl
+            if (active == LlmProviderType.CUSTOM && baseUrl.isBlank()) {
+                local.update {
+                    it.copy(isBusy = false, statusMessage = "Custom provider ke liye Base URL daalo.", keyTestOk = false)
+                }
+                return@launch
+            }
 
             local.update { it.copy(isBusy = true, statusMessage = "Testing ${active.label}...", keyTestOk = null) }
             val result = llmRouter.providerFor(active, baseUrl).testConnection(keyToUse, modelToUse)

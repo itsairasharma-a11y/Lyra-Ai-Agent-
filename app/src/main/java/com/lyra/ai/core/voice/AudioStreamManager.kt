@@ -122,7 +122,8 @@ class AudioStreamManager(
     fun start(
         scope: CoroutineScope,
         onMicPcmChunk: (pcmBytes: ByteArray, samples: ShortArray, length: Int, amplitude: Float, isSpeech: Boolean) -> Unit,
-        onPlaybackAmplitude: (Float) -> Unit
+        onPlaybackAmplitude: (Float) -> Unit,
+        onCaptureError: (String) -> Unit = {}
     ): Boolean {
         if (running.get()) return true
         stop()
@@ -231,10 +232,12 @@ class AudioStreamManager(
                             VoiceDiagnosticsLog.info("Audio", "AudioRecord recovered after interruption")
                             continue
                         } else {
+                            val errMsg = "Mic recover nahi hua (error $read)."
                             _routeStatus.value = _routeStatus.value.copy(
                                 capturing = false,
-                                lastError = "Mic recover nahi hua (error $read)."
+                                lastError = errMsg
                             )
+                            onCaptureError(errMsg)
                             break
                         }
                     }

@@ -55,14 +55,18 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,6 +81,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -131,9 +136,31 @@ fun VoiceEngineScreen(
 
     val liveSnapshot by LyraLiveService.snapshot.collectAsStateWithLifecycle()
     val diagnosticsEntries by VoiceDiagnosticsLog.entries.collectAsStateWithLifecycle()
-    val hasMicPermission = remember {
-        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
+    var hasMicPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasMicPermission = granted
+    }
+    LifecycleResumeEffect(context) {
+        hasMicPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        onPauseOrDispose {}
+    }
+
+    LaunchedEffect(customUrlInput) {
+        val trimmed = customUrlInput.trim()
+        if (trimmed != state.prefs.customBaseUrl.trim()) {
+            delay(500L)
+            viewModel.setCustomBaseUrl(trimmed)
+        }
     }
 
     val ttsManager = remember { LyraTtsManager(context.applicationContext).apply { ensureInitialized() } }
@@ -203,15 +230,27 @@ fun VoiceEngineScreen(
                 ) {
                     StatusBadgeChip(
                         label = if (hasMicPermission) "Mic OK" else "Mic Denied",
-                        ok = hasMicPermission
+                        tone = if (hasMicPermission) BadgeTone.OK else BadgeTone.ERROR
                     )
                     StatusBadgeChip(
                         label = "Route: ${liveSnapshot.audioRouteLabel}",
-                        ok = liveSnapshot.isBluetoothActive || liveSnapshot.audioRouteLabel != "Stopped"
+                        tone = when {
+                            liveSnapshot.isBluetoothActive || liveSnapshot.audioRouteLabel != "Stopped" -> BadgeTone.OK
+                            else -> BadgeTone.WARN
+                        }
                     )
                     StatusBadgeChip(
-                        label = if (state.unifiedLiveSynced) "Unified Brain Synced" else "Unified Brain Ready",
-                        ok = true
+                        label = when {
+                            state.maskedKey == null -> "Unified Brain: No Key"
+                            liveSnapshot.state == LiveVoiceState.ERROR -> "Unified Brain: Err"
+                            state.unifiedLiveSynced -> "Unified Brain Synced"
+                            else -> "Unified Brain Ready"
+                        },
+                        tone = when {
+                            state.maskedKey == null || liveSnapshot.state == LiveVoiceState.ERROR -> BadgeTone.ERROR
+                            state.unifiedLiveSynced -> BadgeTone.OK
+                            else -> BadgeTone.WARN
+                        }
                     )
                     StatusBadgeChip(
                         label = when (state.liveWsTestOk) {
@@ -219,8 +258,39 @@ fun VoiceEngineScreen(
                             false -> "Live WS Err"
                             null -> "Live: ${liveSnapshot.state.label}"
                         },
-                        ok = state.liveWsTestOk ?: (liveSnapshot.state in setOf(LiveVoiceState.LISTENING, LiveVoiceState.SPEAKING, LiveVoiceState.THINKING))
+                        tone = when {
+                            state.liveWsTestOk == true -> BadgeTone.OK
+                            state.liveWsTestOk == false || liveSnapshot.state == LiveVoiceState.ERROR -> BadgeTone.ERROR
+                            liveSnapshot.state in setOf(LiveVoiceState.LISTENING, LiveVoiceState.SPEAKING, LiveVoiceState.THINKING) -> BadgeTone.OK
+                            else -> BadgeTone.WARN
+                        }
                     )
+                }
+                if (!hasMicPermission || liveSnapshot.state == LiveVoiceState.ERROR) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (!hasMicPermission) {
+                            OutlinedNeumorphicButton(
+                                text = "Allow Mic",
+                                leadingIcon = Icons.Rounded.Mic,
+                                onClick = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                                modifier = Modifier.weight(1f),
+                                testTag = "voice_engine_allow_mic_button"
+                            )
+                        }
+                        if (liveSnapshot.state == LiveVoiceState.ERROR) {
+                            OutlinedNeumorphicButton(
+                                text = "Retry Live",
+                                leadingIcon = Icons.Rounded.Refresh,
+                                onClick = { LyraLiveService.sendAction(context, LyraLiveService.ACTION_START) },
+                                modifier = Modifier.weight(1f),
+                                testTag = "voice_engine_retry_live_button"
+                            )
+                        }
+                    }
                 }
             }
 
@@ -613,13 +683,17 @@ fun VoiceEngineScreen(
 
                         OutlinedNeumorphicButton(
                             text = when {
-                                narrationStatus.isLoading -> "Live voice connect ho rahi hai..."
-                                narrationStatus.isPlaying -> "Bol rahi hoon (${narrationStatus.sourceLabel})..."
+                                narrationStatus.isLoading -> "Stop preview (connect ho rahi hai...)"
+                                narrationStatus.isPlaying -> "Stop (${narrationStatus.sourceLabel})"
                                 else -> "Ek test line bulwao (Live Voice)"
                             },
                             leadingIcon = Icons.Rounded.VolumeUp,
-                            enabled = !narrationStatus.isLoading,
+                            enabled = true,
                             onClick = {
+                                if (narrationStatus.isLoading || narrationStatus.isPlaying) {
+                                    liveNarrationPlayer.stop()
+                                    return@OutlinedNeumorphicButton
+                                }
                                 val sampleLine = when (state.prefs.language) {
                                     LyraLanguage.HINDI -> "नमस्ते! मैं लायरा हूँ, आपकी मदद के लिए तैयार हूँ।"
                                     LyraLanguage.ENGLISH -> "Hi there! I am Lyra, ready to help you."
@@ -725,10 +799,7 @@ fun VoiceEngineScreen(
                         if (activeProvider == LlmProviderType.CUSTOM) {
                             OutlinedTextField(
                                 value = customUrlInput,
-                                onValueChange = {
-                                    customUrlInput = it
-                                    viewModel.setCustomBaseUrl(it)
-                                },
+                                onValueChange = { customUrlInput = it },
                                 label = { Text("Base URL (e.g. https://api.example.com/v1)") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth().testTag("custom_base_url_input")
@@ -805,7 +876,13 @@ fun VoiceEngineScreen(
                             )
                             OutlinedNeumorphicButton(
                                 text = "Set",
-                                onClick = { viewModel.setModelForActiveProvider(modelInput) },
+                                enabled = modelInput.isNotBlank() && !state.isBusy,
+                                onClick = {
+                                    viewModel.setModelForActiveProvider(
+                                        modelId = modelInput,
+                                        customBaseUrlOverride = customUrlInput
+                                    )
+                                },
                                 testTag = "save_model_button"
                             )
                         }
@@ -1080,10 +1157,16 @@ private fun UsageMetricBox(label: String, value: String, modifier: Modifier = Mo
     }
 }
 
+private enum class BadgeTone { OK, WARN, ERROR }
+
 @Composable
-private fun StatusBadgeChip(label: String, ok: Boolean) {
+private fun StatusBadgeChip(label: String, tone: BadgeTone) {
     val palette = LyraThemeTokens.palette
-    val tint = if (ok) palette.success else palette.yellowBadge
+    val tint = when (tone) {
+        BadgeTone.OK -> palette.success
+        BadgeTone.WARN -> palette.yellowBadge
+        BadgeTone.ERROR -> palette.error
+    }
     Row(
         modifier = Modifier
             .height(36.dp)

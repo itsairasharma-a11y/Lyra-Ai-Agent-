@@ -81,6 +81,8 @@ class LiveNarrationPlayer(
 
         val cleanKey = apiKey.trim()
         val cacheFile = cacheFileFor(
+            preferredModelId = preferredModelId,
+            language = language,
             voiceName = voiceName,
             style = style,
             speakingSpeed = speakingSpeed,
@@ -97,7 +99,7 @@ class LiveNarrationPlayer(
                         isLoading = false,
                         isPlaying = true,
                         sourceLabel = "Live Voice (cached)",
-                        activeModelId = GeminiLiveClient.lastVerifiedModelId.orEmpty()
+                        activeModelId = preferredModelId
                     )
                     playPcmBuffer24k(cachedPcm)
                     _status.value = _status.value.copy(isPlaying = false, isLoading = false)
@@ -126,6 +128,7 @@ class LiveNarrationPlayer(
             )
 
             val track = createAudioTrack24k()
+            val trackReady = track?.state == AudioTrack.STATE_INITIALIZED
             val pcmCollector = ByteArrayOutputStream(64 * 1024)
             var startedPlayback = false
 
@@ -140,6 +143,7 @@ class LiveNarrationPlayer(
                 onAudioChunk24k = { chunk ->
                     if (!isActive || chunk.isEmpty()) return@streamNarration24k
                     pcmCollector.write(chunk)
+                    if (!trackReady || track == null) return@streamNarration24k
                     if (!startedPlayback) {
                         startedPlayback = true
                         requestTransientFocus()
@@ -157,8 +161,7 @@ class LiveNarrationPlayer(
                 }
             )
 
-            if (startedPlayback) {
-                // Allow buffered tail audio to drain smoothly before releasing AudioTrack
+            if (startedPlayback && track != null) {
                 runCatching { track.stop() }
                 runCatching { track.release() }
                 synchronized(this@LiveNarrationPlayer) {
@@ -166,7 +169,7 @@ class LiveNarrationPlayer(
                 }
                 abandonFocus()
             } else {
-                runCatching { track.release() }
+                runCatching { track?.release() }
             }
 
             result.fold(
@@ -209,7 +212,11 @@ class LiveNarrationPlayer(
     }
 
     private suspend fun playPcmBuffer24k(pcmBytes: ByteArray) {
-        val track = createAudioTrack24k()
+        val track = createAudioTrack24k() ?: return
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { track.release() }
+            return
+        }
         synchronized(this) { activeTrack = track }
         requestTransientFocus()
         try {
@@ -239,7 +246,7 @@ class LiveNarrationPlayer(
         speakingSpeed: Float,
         note: String?
     ) = withContext(Dispatchers.Main) {
-        fallbackTts.speak(
+        val ok = fallbackTts.speak(
             text = text,
             language = language,
             style = style,
@@ -250,7 +257,7 @@ class LiveNarrationPlayer(
             isLoading = false,
             isPlaying = false,
             sourceLabel = "Device TTS",
-            lastError = note
+            lastError = if (ok) note else (note ?: fallbackTts.status.value.lastError ?: "Device TTS ready nahi hai.")
         )
     }
 
@@ -277,13 +284,13 @@ class LiveNarrationPlayer(
         playerScope.cancel()
     }
 
-    private fun createAudioTrack24k(): AudioTrack {
+    private fun createAudioTrack24k(): AudioTrack? = runCatching {
         val minBuf = AudioTrack.getMinBufferSize(
             SAMPLE_RATE_HZ,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4096)
-        return AudioTrack.Builder()
+        AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ASSISTANT)
@@ -300,17 +307,26 @@ class LiveNarrationPlayer(
             .setBufferSizeInBytes(minBuf * 2)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
-    }
+    }.getOrNull()
 
     private fun cacheFileFor(
+        preferredModelId: String,
+        language: LyraLanguage,
         voiceName: String,
         style: VoiceStylePreset,
         speakingSpeed: Float,
         affectiveVoice: Boolean,
         text: String
     ): File {
-        val speedBucket = ((speakingSpeed * 10f).toInt() / 10f).toString()
-        val key = "v1|${voiceName.lowercase()}|${style.name}|$speedBucket|$affectiveVoice|$text"
+        val key = buildCacheKey(
+            preferredModelId = preferredModelId,
+            language = language,
+            voiceName = voiceName,
+            style = style,
+            speakingSpeed = speakingSpeed,
+            affectiveVoice = affectiveVoice,
+            text = text
+        )
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(key.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
@@ -356,6 +372,8 @@ class LiveNarrationPlayer(
     }
 
     private fun shortModelBadge(modelId: String): String = when {
+        modelId.contains("4-live") -> "4 Live"
+        modelId.contains("live-1") -> "Live 1"
         modelId.contains("3.8") -> "3.8"
         modelId.contains("3.5") -> "3.5"
         modelId.contains("3.1") -> "3.1"
@@ -366,5 +384,18 @@ class LiveNarrationPlayer(
     companion object {
         private const val SAMPLE_RATE_HZ = 24_000
         private const val MIN_CACHE_BYTES = 2_000
+
+        internal fun buildCacheKey(
+            preferredModelId: String,
+            language: LyraLanguage,
+            voiceName: String,
+            style: VoiceStylePreset,
+            speakingSpeed: Float,
+            affectiveVoice: Boolean,
+            text: String
+        ): String {
+            val speedBucket = ((speakingSpeed * 10f).toInt() / 10f).toString()
+            return "v2|${preferredModelId.trim().lowercase()}|${language.name}|${voiceName.lowercase()}|${style.name}|$speedBucket|$affectiveVoice|$text"
+        }
     }
 }

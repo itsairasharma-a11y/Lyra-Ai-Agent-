@@ -66,8 +66,8 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -83,6 +83,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lyra.ai.core.data.LyraLanguage
+import com.lyra.ai.core.data.PauseAfterSpeak
 import com.lyra.ai.core.voice.LiveVoiceState
 import com.lyra.ai.core.voice.LyraLiveService
 import com.lyra.ai.ui.components.LyraOrb
@@ -138,7 +139,17 @@ fun CallingScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            runCatching { ProcessCameraProvider.getInstance(context).get().unbindAll() }
+            runCatching {
+                val future = ProcessCameraProvider.getInstance(context)
+                if (future.isDone) {
+                    future.get().unbindAll()
+                } else {
+                    future.addListener(
+                        { runCatching { future.get().unbindAll() } },
+                        ContextCompat.getMainExecutor(context)
+                    )
+                }
+            }
             frameExecutor.shutdown()
         }
     }
@@ -146,7 +157,14 @@ fun CallingScreen(
     LaunchedEffect(liveCameraOn, hasCameraPermission, useFrontCamera, lifecycleOwner) {
         val future = ProcessCameraProvider.getInstance(context)
         if (!liveCameraOn || !hasCameraPermission) {
-            runCatching { future.get().unbindAll() }
+            if (future.isDone) {
+                runCatching { future.get().unbindAll() }
+            } else {
+                future.addListener(
+                    { runCatching { future.get().unbindAll() } },
+                    ContextCompat.getMainExecutor(context)
+                )
+            }
             return@LaunchedEffect
         }
         future.addListener({
@@ -478,6 +496,37 @@ fun CallingScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                }
+
+                if (liveSnapshot.state == LiveVoiceState.ERROR) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedNeumorphicButton(
+                        text = "Voice Engine check karo",
+                        onClick = onOpenVoiceEngine,
+                        testTag = "calling_error_open_voice_engine"
+                    )
+                }
+
+                val isManualTurnMode = settingsState.prefs.manualMicMode ||
+                    settingsState.prefs.pauseAfterSpeak == PauseAfterSpeak.OFF
+                val canSendPttTurn = liveSnapshot.state in setOf(
+                    LiveVoiceState.LISTENING,
+                    LiveVoiceState.SPEAKING
+                )
+                if (isManualTurnMode && canSendPttTurn) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedNeumorphicButton(
+                        text = if (liveSnapshot.pttActive) "End Turn (Bhej do)" else "Speak (Push-to-Talk)",
+                        leadingIcon = if (liveSnapshot.pttActive) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                        onClick = {
+                            LyraLiveService.sendAction(
+                                context,
+                                if (liveSnapshot.pttActive) LyraLiveService.ACTION_PTT_END
+                                else LyraLiveService.ACTION_PTT_START
+                            )
+                        },
+                        testTag = "calling_ptt_turn_button"
+                    )
                 }
             }
 

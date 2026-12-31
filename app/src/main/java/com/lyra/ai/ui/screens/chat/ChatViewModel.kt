@@ -39,8 +39,11 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import com.lyra.ai.core.update.UpdateUiState
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 
 data class ChatUiState(
@@ -314,13 +317,6 @@ class ChatViewModel(
 
             // Unified Chat hook for in-app updates (shares the exact same AppUpdateManager state)
             if (attachment == null && appUpdateManager != null && looksLikeUpdateQuery(text)) {
-                appUpdateManager.checkForUpdate(manual = true)
-                val summary = appUpdateManager.formatChatSummary()
-                chatRepo.addMessage(
-                    sessionId = sessionId,
-                    role = "model",
-                    content = summary
-                )
                 localState.update {
                     it.copy(
                         input = if (overrideText == null) "" else it.input,
@@ -328,6 +324,26 @@ class ChatViewModel(
                         errorBanner = null
                     )
                 }
+                val current = appUpdateManager.state.value
+                val needsWait = current is UpdateUiState.Idle ||
+                    current is UpdateUiState.UpToDate ||
+                    current is UpdateUiState.Error ||
+                    current is UpdateUiState.Checking
+                if (needsWait) {
+                    appUpdateManager.checkForUpdate(manual = true)
+                    withTimeoutOrNull(18_000L) {
+                        appUpdateManager.state.first { st ->
+                            st !is UpdateUiState.Idle && st !is UpdateUiState.Checking
+                        }
+                    }
+                }
+                val summary = appUpdateManager.formatChatSummary()
+                chatRepo.addMessage(
+                    sessionId = sessionId,
+                    role = "model",
+                    content = summary
+                )
+                LyraLiveService.syncBackgroundMessage("model", summary)
                 return@launch
             }
 

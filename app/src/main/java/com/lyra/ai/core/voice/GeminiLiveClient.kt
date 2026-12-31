@@ -80,6 +80,8 @@ class GeminiLiveClient(
 
     fun hasResumptionHandle(): Boolean = !sessionResumptionHandle.isNullOrBlank()
 
+    fun isSessionReady(): Boolean = webSocket != null && setupComplete.get()
+
     fun clearResumptionHandle() {
         sessionResumptionHandle = null
     }
@@ -227,6 +229,10 @@ class GeminiLiveClient(
                     ) {
                         return@withContext Result.failure(err)
                     }
+                    // Stale cached model failed (e.g. deprecated/404/1008) — drop it so we don't keep stalling.
+                    if (lastVerifiedModelId.equals(cached, ignoreCase = true)) {
+                        lastVerifiedModelId = null
+                    }
                 }
             }
         }
@@ -367,7 +373,7 @@ class GeminiLiveClient(
                     includeAffectiveField = false,
                     resumptionHandle = null
                 )
-                webSocket.send(setup.toString())
+                runCatching { webSocket.send(setup.toString()) }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -394,7 +400,10 @@ class GeminiLiveClient(
         })
 
         val res = withTimeoutOrNull(timeoutMs) { outcome.await() }
-            ?: Result.failure(IllegalStateException("Handshake timeout ($modelId @ $apiVersion)"))
+        if (res == null) {
+            runCatching { ws.cancel() }
+            return Result.failure(IllegalStateException("Handshake timeout ($modelId @ $apiVersion)"))
+        }
         runCatching { ws.close(1000, "Probe complete") }
         return res
     }
@@ -730,7 +739,11 @@ class GeminiLiveClient(
                     includeAffectiveField = includeAffectiveField,
                     resumptionHandle = handle
                 )
-                ws.send(setupMsg.toString())
+                val sent = runCatching { ws.send(setupMsg.toString()) }.getOrDefault(false)
+                if (!sent) {
+                    callbacks.onDisconnected("Setup message bhej nahi paaye.", 0)
+                    return
+                }
                 startSetupWatchdog(scope, ws, modelId, callbacks)
             }
 
@@ -750,6 +763,7 @@ class GeminiLiveClient(
                 setupComplete.set(false)
                 stopSetupWatchdog()
                 stopIdleWatchdog()
+                if (code == 1007 || code == 1008) clearResumptionHandle()
                 runCatching { ws.close(1000, null) }
                 val friendly = friendlyCloseReason(code, reason)
                 VoiceDiagnosticsLog.warn("GeminiLive", "Closing ($code): $friendly")
@@ -774,6 +788,7 @@ class GeminiLiveClient(
                 setupComplete.set(false)
                 stopSetupWatchdog()
                 stopIdleWatchdog()
+                if (code == 1007 || code == 1008) clearResumptionHandle()
                 val friendly = friendlyCloseReason(code, reason)
                 if (code != 1000) VoiceDiagnosticsLog.warn("GeminiLive", "Closed ($code): $friendly")
                 callbacks.onDisconnected(friendly, code)
@@ -800,7 +815,7 @@ class GeminiLiveClient(
                 )
             )
         )
-        ws.send(payload.toString())
+        runCatching { ws.send(payload.toString()) }
     }
 
     fun sendActivityStart(): Boolean {
@@ -825,6 +840,17 @@ class GeminiLiveClient(
         return runCatching { ws.send(payload.toString()) }.getOrDefault(false)
     }
 
+    /**
+     * Flushes any cached audio buffer on the server when the client pauses or ends speech
+     * so automatic VAD responds immediately instead of waiting for silence timeout.
+     */
+    fun sendAudioStreamEnd(): Boolean {
+        val ws = webSocket ?: return false
+        if (!setupComplete.get()) return false
+        val payload = buildAudioStreamEndMessage()
+        return runCatching { ws.send(payload.toString()) }.getOrDefault(false)
+    }
+
     fun sendImageJpeg(jpegBytes: ByteArray) {
         val ws = webSocket ?: return
         if (!setupComplete.get() || jpegBytes.isEmpty()) return
@@ -841,7 +867,7 @@ class GeminiLiveClient(
                 )
             )
         )
-        ws.send(payload.toString())
+        runCatching { ws.send(payload.toString()) }
     }
 
     fun sendLanguageHint(languageInstruction: String) {
@@ -865,7 +891,7 @@ class GeminiLiveClient(
                 )
                 .put("turnComplete", true)
         )
-        ws.send(payload.toString())
+        runCatching { ws.send(payload.toString()) }
     }
 
     fun sendTextTurn(text: String): Boolean {
@@ -1074,11 +1100,13 @@ class GeminiLiveClient(
                         .put("response", JSONObject().put("result", resultText))
                 )
             }
-            ws.send(
-                JSONObject()
-                    .put("toolResponse", JSONObject().put("functionResponses", responses))
-                    .toString()
-            )
+            runCatching {
+                ws.send(
+                    JSONObject()
+                        .put("toolResponse", JSONObject().put("functionResponses", responses))
+                        .toString()
+                )
+            }
             return
         }
 
@@ -1277,6 +1305,11 @@ class GeminiLiveClient(
         return JSONObject().put("setup", setupObj)
     }
 
+    internal fun buildAudioStreamEndMessage(): JSONObject = JSONObject().put(
+        "realtimeInput",
+        JSONObject().put("audioStreamEnd", true)
+    )
+
     private fun friendlyCloseReason(code: Int, reason: String): String {
         val clean = reason.trim()
         return when {
@@ -1329,6 +1362,21 @@ class GeminiLiveClient(
 
         @Volatile
         internal var lastVerifiedApiVersion: String = API_V1_BETA
+
+        private val unsupportedAffectiveModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+        fun markAffectiveUnsupported(modelId: String) {
+            if (modelId.isNotBlank()) unsupportedAffectiveModels.add(modelId.trim().lowercase())
+        }
+
+        fun isAffectiveUnsupported(modelId: String): Boolean =
+            unsupportedAffectiveModels.contains(modelId.trim().lowercase())
+
+        fun clearCachedLiveModel() {
+            lastVerifiedModelId = null
+            lastVerifiedApiVersion = API_V1_BETA
+            unsupportedAffectiveModels.clear()
+        }
 
         internal fun wsEndpointFor(apiVersion: String): String =
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.$apiVersion.GenerativeService.BidiGenerateContent"
@@ -1399,21 +1447,21 @@ class GeminiLiveClient(
             return when {
                 lower == "gemini-4-live" -> 0
                 lower.contains("4-live") -> 1
-                lower == "gemini-3.8-live" -> 2
-                lower.contains("3.8-live-extended-thinking") -> 3
-                lower.contains("3.8-live") -> 4
-                lower == "gemini-3.5-flash-live" || lower == "gemini-3.5-live" -> 5
-                lower.contains("3.5-flash-live") || lower.contains("3.5-live") -> 6
-                lower == "gemini-3.1-flash-live-preview" -> 7
-                lower.contains("3.1-flash-live") || lower.contains("3.1-live") -> 8
-                lower.contains("3-flash-live") -> 9
-                lower == "gemini-2.5-flash-native-audio-preview-12-2025" -> 10
-                lower == "gemini-2.5-flash-native-audio-latest" -> 11
-                lower.contains("2.5-flash-native-audio") -> 12
-                lower.contains("live-2.5-flash-native-audio") -> 13
-                lower.contains("live-2.5") -> 14
-                lower.contains("native-audio") -> 15
-                lower == "gemini-live-1" -> 16
+                lower == "gemini-live-1" -> 2
+                lower == "gemini-3.8-live" -> 3
+                lower.contains("3.8-live-extended-thinking") -> 4
+                lower.contains("3.8-live") -> 5
+                lower == "gemini-3.5-flash-live" || lower == "gemini-3.5-live" -> 6
+                lower.contains("3.5-flash-live") || lower.contains("3.5-live") -> 7
+                lower == "gemini-3.1-flash-live-preview" -> 8
+                lower.contains("3.1-flash-live") || lower.contains("3.1-live") -> 9
+                lower.contains("3-flash-live") -> 10
+                lower == "gemini-2.5-flash-native-audio-preview-12-2025" -> 11
+                lower == "gemini-2.5-flash-native-audio-latest" -> 12
+                lower.contains("2.5-flash-native-audio") -> 13
+                lower.contains("live-2.5-flash-native-audio") -> 14
+                lower.contains("live-2.5") -> 15
+                lower.contains("native-audio") -> 16
                 lower.contains("flash") -> 17
                 else -> 18
             }
@@ -1444,6 +1492,7 @@ class GeminiLiveClient(
          * Official + requested Live model fallback chain used whenever REST metadata is empty or a selected ID is unavailable.
          */
         val KNOWN_LIVE_FALLBACKS = listOf(
+            "gemini-live-1",
             "gemini-4-live",
             "gemini-3.8-live",
             "gemini-3.5-flash-live",
@@ -1452,8 +1501,7 @@ class GeminiLiveClient(
             "gemini-2.5-flash-native-audio-preview-12-2025",
             "gemini-2.5-flash-native-audio-latest",
             "gemini-live-2.5-flash-native-audio",
-            "gemini-live-2.5-flash-preview-native-audio-09-2025",
-            "gemini-live-1"
+            "gemini-live-2.5-flash-preview-native-audio-09-2025"
         )
 
         data class LiveVoiceModelOption(
@@ -1468,8 +1516,9 @@ class GeminiLiveClient(
         )
 
         val LIVE_VOICE_MODELS = listOf(
+            LiveVoiceModelOption("gemini-live-1", "Live 1 (GA) ★", "Official Stable Bidi"),
             LiveVoiceModelOption("gemini-4-live", "4 Live", "Next-Gen · Auto-fallback"),
-            LiveVoiceModelOption("gemini-3.8-live", "3.8 Live ★", "Flagship · Auto-fallback"),
+            LiveVoiceModelOption("gemini-3.8-live", "3.8 Live", "Flagship · Auto-fallback"),
             LiveVoiceModelOption("gemini-3.5-flash-live", "3.5 Live", "Fast Real-Time Audio"),
             LiveVoiceModelOption("gemini-3.1-flash-live-preview", "3.1 Live Preview", "Official Live Preview"),
             LiveVoiceModelOption("gemini-3.1-flash-live", "3.1 Live", "Stable 3.1 Alias"),

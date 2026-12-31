@@ -309,4 +309,71 @@ class VoiceEngineUnitTest {
         assertFalse("gemini-2.5-flash-preview-tts" in parsedIds)
         assertFalse("gemini-2.0-flash" in parsedIds)
     }
+
+    @Test
+    fun `audioStreamEnd message matches Gemini Live realtimeInput schema`() {
+        val client = GeminiLiveClient()
+        val msg = client.buildAudioStreamEndMessage()
+        assertTrue(msg.has("realtimeInput"))
+        assertTrue(msg.getJSONObject("realtimeInput").getBoolean("audioStreamEnd"))
+    }
+
+    @Test
+    fun `gemini-live-1 is in menu, fallbacks, and sorts ahead of gemini-3_8-live`() {
+        val menuIds = GeminiLiveClient.LIVE_VOICE_MODELS.map { it.id }
+        assertTrue("gemini-live-1" in menuIds)
+
+        val candidates = GeminiLiveClient.buildLiveCandidateModels(
+            preferredModelId = GeminiLiveClient.AUTO_LIVE_MODEL,
+            discovered = emptyList()
+        )
+        assertTrue("gemini-live-1" in candidates)
+
+        val sorted = GeminiLiveClient.sortLiveModels(listOf("gemini-3.8-live", "gemini-live-1"))
+        assertEquals("gemini-live-1", sorted.first())
+    }
+
+    @Test
+    fun `affective unsupported tracker and clearCachedLiveModel work cleanly`() {
+        GeminiLiveClient.clearCachedLiveModel()
+        assertFalse(GeminiLiveClient.isAffectiveUnsupported("gemini-live-1"))
+        GeminiLiveClient.markAffectiveUnsupported("Gemini-Live-1")
+        assertTrue(GeminiLiveClient.isAffectiveUnsupported("gemini-live-1"))
+        GeminiLiveClient.clearCachedLiveModel()
+        assertFalse(GeminiLiveClient.isAffectiveUnsupported("gemini-live-1"))
+    }
+
+    @Test
+    fun `narration cache key isolates language and preferred model`() {
+        val base = com.lyra.ai.core.voice.LiveNarrationPlayer.buildCacheKey(
+            preferredModelId = "gemini-live-1",
+            language = com.lyra.ai.core.data.LyraLanguage.HINGLISH,
+            voiceName = "Aoede",
+            style = com.lyra.ai.core.data.VoiceStylePreset.SOFT,
+            speakingSpeed = 1.0f,
+            affectiveVoice = true,
+            text = "Namaste"
+        )
+        val diffLang = com.lyra.ai.core.voice.LiveNarrationPlayer.buildCacheKey(
+            preferredModelId = "gemini-live-1",
+            language = com.lyra.ai.core.data.LyraLanguage.HINDI,
+            voiceName = "Aoede",
+            style = com.lyra.ai.core.data.VoiceStylePreset.SOFT,
+            speakingSpeed = 1.0f,
+            affectiveVoice = true,
+            text = "Namaste"
+        )
+        val diffModel = com.lyra.ai.core.voice.LiveNarrationPlayer.buildCacheKey(
+            preferredModelId = "gemini-3.8-live",
+            language = com.lyra.ai.core.data.LyraLanguage.HINGLISH,
+            voiceName = "Aoede",
+            style = com.lyra.ai.core.data.VoiceStylePreset.SOFT,
+            speakingSpeed = 1.0f,
+            affectiveVoice = true,
+            text = "Namaste"
+        )
+        assertFalse(base == diffLang)
+        assertFalse(base == diffModel)
+    }
 }
+

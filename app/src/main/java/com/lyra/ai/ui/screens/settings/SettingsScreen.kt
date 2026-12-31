@@ -438,8 +438,8 @@ fun SettingsScreen(
     }
 
     if (showNameDialog) {
-        var nameInput by remember { mutableStateOf(state.prefs.userName) }
-        var musicAppInput by remember { mutableStateOf(state.prefs.preferredMusicApp) }
+        var nameInput by remember(state.prefs.userName) { mutableStateOf(state.prefs.userName) }
+        var musicAppInput by remember(state.prefs.preferredMusicApp) { mutableStateOf(state.prefs.preferredMusicApp) }
         AlertDialog(
             onDismissRequest = { showNameDialog = false },
             containerColor = palette.cardSurface,

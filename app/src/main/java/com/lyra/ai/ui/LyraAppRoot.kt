@@ -92,7 +92,10 @@ import com.lyra.ai.ui.theme.ThemeMode
 import kotlinx.coroutines.launch
 
 @Composable
-fun LyraAppRoot(container: AppContainer) {
+fun LyraAppRoot(
+    container: AppContainer,
+    openUpdateSheetTrigger: Int = 0
+) {
     val prefs by container.prefsRepo.prefsFlow.collectAsStateWithLifecycle(initialValue = null)
     val safetyRequest by container.safetyGate.pendingRequest.collectAsStateWithLifecycle()
     val liveSnapshot by LyraLiveService.snapshot.collectAsStateWithLifecycle()
@@ -112,6 +115,11 @@ fun LyraAppRoot(container: AppContainer) {
     var showUpdateSourceDialog by remember { mutableStateOf(false) }
     val maskedUpdateToken = remember(keyVersion) {
         container.apiKeyStore.getMaskedGithubUpdateToken()
+    }
+    LaunchedEffect(openUpdateSheetTrigger) {
+        if (openUpdateSheetTrigger > 0 && FeatureFlags.ENABLE_IN_APP_UPDATES) {
+            showUpdateSheet = true
+        }
     }
 
     val factory = remember(container) {
@@ -165,7 +173,13 @@ fun LyraAppRoot(container: AppContainer) {
                             container.apiKeyStore,
                             container.chatRepo,
                             container.llmRouter,
-                            container.unifiedBrain
+                            container.unifiedBrain,
+                            onLiveConfigChanged = { resetSession ->
+                                LyraLiveService.notifyConfigChanged(container.appContext, resetSession)
+                            },
+                            onLanguageChanged = { instruction ->
+                                LyraLiveService.sendLanguageUpdate(container.appContext, instruction)
+                            }
                         ) as T
                     modelClass.isAssignableFrom(TerminalViewModel::class.java) ->
                         TerminalViewModel(container.termuxBridge, container.database.lyraDao(), container.safetyGate) as T

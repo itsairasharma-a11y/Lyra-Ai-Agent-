@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -96,6 +97,7 @@ class LyraLiveService : Service() {
     private var pttTalking = false
     @Volatile
     private var lastManualMode = false
+    private val wasSendingSpeech = AtomicBoolean(false)
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -207,6 +209,10 @@ class LyraLiveService : Service() {
             ACTION_TOGGLE_MUTE -> {
                 val newMuted = !audioManager.isMuted()
                 audioManager.setMuted(newMuted)
+                if (newMuted) {
+                    wasSendingSpeech.set(false)
+                    activeLiveClient?.sendAudioStreamEnd()
+                }
                 updateSnapshot {
                     it.copy(
                         muted = newMuted,
@@ -246,6 +252,37 @@ class LyraLiveService : Service() {
                     activeLiveClient?.sendLanguageHint(instruction)
                 }
             }
+            ACTION_REFRESH_CONFIG -> {
+                val resetSession = intent.getBooleanExtra(EXTRA_RESET_SESSION, false)
+                val snap = _snapshot.value
+                if (!snap.isServiceRunning || snap.state == LiveVoiceState.IDLE) {
+                    return START_NOT_STICKY
+                }
+                if (resetSession) {
+                    liveClient.clearResumptionHandle()
+                    if (snap.state in setOf(
+                            LiveVoiceState.CONNECTING,
+                            LiveVoiceState.LISTENING,
+                            LiveVoiceState.THINKING,
+                            LiveVoiceState.SPEAKING
+                        )
+                    ) {
+                        reconnectAttempts.set(0)
+                        retriedWithoutAffectiveField = false
+                        sessionJob?.cancel()
+                        reconnectJob?.cancel()
+                        sessionJob = serviceScope.launch {
+                            startLiveSession(replayPreRoll = false, useAffectiveField = true)
+                        }
+                    }
+                } else {
+                    val app = (application as LyraApplication).container
+                    serviceScope.launch {
+                        val prefs = app.prefsRepo.getSnapshot()
+                        lastManualMode = prefs.manualMicMode || prefs.pauseAfterSpeak == PauseAfterSpeak.OFF
+                    }
+                }
+            }
             ACTION_SLEEP -> {
                 enterSleepMode("Standby — zero API cost. Tap Wake to speak instantly.")
             }
@@ -279,6 +316,7 @@ class LyraLiveService : Service() {
         val app = (application as LyraApplication).container
         val apiKey = app.apiKeyStore.getGeminiKey().orEmpty()
         if (apiKey.isBlank()) {
+            app.unifiedBrain.onLiveDisconnected()
             updateSnapshot {
                 it.copy(
                     isServiceRunning = true,
@@ -320,6 +358,7 @@ class LyraLiveService : Service() {
             affectiveVoice = prefs.affectiveVoice
         ).getOrElse { err ->
             releaseWakeLock()
+            app.unifiedBrain.onLiveDisconnected()
             VoiceDiagnosticsLog.error("Service", "Model discovery failed: ${err.message}")
             updateSnapshot {
                 it.copy(
@@ -371,26 +410,51 @@ class LyraLiveService : Service() {
         val callbacks = object : LiveSessionCallbacks {
             override fun onConnected(modelId: String) {
                 reconnectAttempts.set(0)
+                wasSendingSpeech.set(false)
                 val startedAudio = audioManager.start(
                     scope = serviceScope,
                     onMicPcmChunk = { bytes, _, _, amp, isSpeech ->
-                        if (_snapshot.value.state != LiveVoiceState.SLEEPING && bytes.isNotEmpty()) {
-                            // Gate uplink during silence in auto-VAD mode or when PTT isn't held
-                            val allowSend = if (lastManualMode) pttTalking else isSpeech
-                            if (allowSend) {
-                                liveClient.sendPcm16k(bytes, hasSpeech = isSpeech)
-                            }
-                            if (_snapshot.value.state == LiveVoiceState.LISTENING) {
-                                updateSnapshot { it.copy(amplitude = if (allowSend) amp else amp * 0.25f) }
-                                updateOverlayThrottled(LiveVoiceState.LISTENING, amp)
+                        if (_snapshot.value.state != LiveVoiceState.SLEEPING) {
+                            if (bytes.isEmpty()) {
+                                if (wasSendingSpeech.getAndSet(false) && !lastManualMode) {
+                                    liveClient.sendAudioStreamEnd()
+                                }
+                            } else {
+                                // Gate uplink during silence in auto-VAD mode or when PTT isn't held
+                                val allowSend = if (lastManualMode) pttTalking else isSpeech
+                                if (allowSend) {
+                                    wasSendingSpeech.set(true)
+                                    liveClient.sendPcm16k(bytes, hasSpeech = isSpeech)
+                                } else if (!lastManualMode && wasSendingSpeech.getAndSet(false)) {
+                                    // Flush server-side automatic VAD immediately when user stops speaking
+                                    liveClient.sendAudioStreamEnd()
+                                }
+                                if (_snapshot.value.state == LiveVoiceState.LISTENING) {
+                                    updateSnapshot { it.copy(amplitude = if (allowSend) amp else amp * 0.25f) }
+                                    updateOverlayThrottled(LiveVoiceState.LISTENING, amp)
+                                }
                             }
                         }
                     },
                     onPlaybackAmplitude = { amp ->
                         updateSnapshot { it.copy(amplitude = amp) }
+                    },
+                    onCaptureError = { errMsg ->
+                        serviceScope.launch {
+                            app.unifiedBrain.onLiveDisconnected()
+                            updateSnapshot {
+                                it.copy(
+                                    state = LiveVoiceState.ERROR,
+                                    amplitude = 0f,
+                                    statusDetail = errMsg
+                                )
+                            }
+                            refreshNotification(force = true)
+                        }
                     }
                 )
                 if (!startedAudio) {
+                    app.unifiedBrain.onLiveDisconnected()
                     updateSnapshot {
                         it.copy(state = LiveVoiceState.ERROR, statusDetail = "Microphone permission ya AudioRecord error.")
                     }
@@ -509,11 +573,17 @@ class LyraLiveService : Service() {
                 // Automatic fallback if model rejects `enableAffectiveDialog` field with 1007
                 if (closeCode == 1007 && useAffectiveField && !retriedWithoutAffectiveField) {
                     retriedWithoutAffectiveField = true
-                    VoiceDiagnosticsLog.warn("Service", "Model rejected enableAffectiveDialog — retrying with prompt tone only")
+                    GeminiLiveClient.markAffectiveUnsupported(modelId)
+                    liveClient.clearResumptionHandle()
+                    VoiceDiagnosticsLog.warn("Service", "Model '$modelId' rejected enableAffectiveDialog — retrying with prompt tone only")
                     serviceScope.launch {
                         startLiveSession(replayPreRoll = false, useAffectiveField = false)
                     }
                     return
+                }
+
+                if (closeCode == 1007 || closeCode == 1008) {
+                    liveClient.clearResumptionHandle()
                 }
 
                 // Auto-reconnect on server goAway rotation or transient drops using sessionResumption handle
@@ -537,6 +607,7 @@ class LyraLiveService : Service() {
                 if (snap.isServiceRunning && snap.state != LiveVoiceState.SLEEPING && snap.state != LiveVoiceState.IDLE) {
                     releaseWakeLock()
                     audioManager.stop()
+                    app.unifiedBrain.onLiveDisconnected()
                     val isNormalSleep = reason.equals("Sleep", ignoreCase = true) ||
                         reason.equals("Idle auto-sleep", ignoreCase = true)
                     val nextState = if (isNormalSleep) LiveVoiceState.SLEEPING else LiveVoiceState.ERROR
@@ -550,6 +621,10 @@ class LyraLiveService : Service() {
         }
 
         val effectivePause = if (prefs.manualMicMode) PauseAfterSpeak.OFF else prefs.pauseAfterSpeak
+        val allowAffectiveField = prefs.affectiveVoice &&
+            useAffectiveField &&
+            !GeminiLiveClient.isAffectiveUnsupported(modelId)
+        activeLiveClient = liveClient
         liveClient.connect(
             scope = serviceScope,
             apiKey = apiKey,
@@ -560,11 +635,10 @@ class LyraLiveService : Service() {
             toolHandler = toolHandler,
             callbacks = callbacks,
             affectiveVoice = prefs.affectiveVoice,
-            includeAffectiveField = prefs.affectiveVoice && useAffectiveField,
+            includeAffectiveField = allowAffectiveField,
             useSessionResumption = true,
             apiVersion = apiVersion
         )
-        activeLiveClient = liveClient
     }
 
     private fun scheduleReconnect(delayMs: Long, replayPreRoll: Boolean) {
@@ -795,7 +869,9 @@ class LyraLiveService : Service() {
         const val ACTION_SLEEP = "com.lyra.ai.live.SLEEP"
         const val ACTION_STOP = "com.lyra.ai.live.STOP"
         const val ACTION_UPDATE_LANGUAGE = "com.lyra.ai.live.UPDATE_LANGUAGE"
+        const val ACTION_REFRESH_CONFIG = "com.lyra.ai.live.REFRESH_CONFIG"
         const val EXTRA_LANGUAGE_INSTRUCTION = "extra_language_instruction"
+        const val EXTRA_RESET_SESSION = "extra_reset_session"
 
         @Volatile
         private var activeLiveClient: GeminiLiveClient? = null
@@ -804,8 +880,9 @@ class LyraLiveService : Service() {
         val snapshot: StateFlow<LiveServiceSnapshot> = _snapshot.asStateFlow()
 
         fun isLiveConnected(): Boolean {
+            val client = activeLiveClient ?: return false
             val st = _snapshot.value.state
-            return activeLiveClient != null &&
+            return client.isSessionReady() &&
                 st in setOf(LiveVoiceState.LISTENING, LiveVoiceState.THINKING, LiveVoiceState.SPEAKING)
         }
 
@@ -830,10 +907,19 @@ class LyraLiveService : Service() {
         }
 
         fun sendLanguageUpdate(context: Context, instruction: String) {
-            if (activeLiveClient == null) return
+            if (!isLiveConnected()) return
             val intent = Intent(context, LyraLiveService::class.java).apply {
                 action = ACTION_UPDATE_LANGUAGE
                 putExtra(EXTRA_LANGUAGE_INSTRUCTION, instruction)
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun notifyConfigChanged(context: Context, resetSession: Boolean) {
+            if (!_snapshot.value.isServiceRunning) return
+            val intent = Intent(context, LyraLiveService::class.java).apply {
+                action = ACTION_REFRESH_CONFIG
+                putExtra(EXTRA_RESET_SESSION, resetSession)
             }
             runCatching { context.startService(intent) }
         }
