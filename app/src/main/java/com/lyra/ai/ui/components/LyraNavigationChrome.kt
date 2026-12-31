@@ -210,8 +210,8 @@ fun LyraBottomBar(
                 )
                 .clip(CircleShape)
                 .background(
-                    if (isLiveVoiceActive) Brush.radialGradient(listOf(Color(0xFFFF8FA3), Color(0xFFFF4D6D), Color(0xFFB31B36)))
-                    else Brush.radialGradient(listOf(Color(0xFF9BF6FF), palette.accentStart, palette.accentPurple))
+                    if (isLiveVoiceActive) Brush.radialGradient(listOf(palette.accentPink, palette.error, palette.cardShadow))
+                    else Brush.radialGradient(listOf(palette.cyanGlow, palette.accentStart, palette.accentPurple))
                 )
                 .border(2.2.dp, Color.White.copy(alpha = 0.7f), CircleShape)
                 .clickable(
@@ -316,7 +316,7 @@ fun LyraDrawerContent(
                 modifier = Modifier
                     .size(44.dp)
                     .clip(CircleShape)
-                    .background(Brush.radialGradient(listOf(Color(0xFF9BE6FF), palette.accentStart))),
+                    .background(Brush.radialGradient(listOf(palette.cyanGlow, palette.accentStart, palette.accentPurple))),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(Icons.Outlined.AutoAwesome, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))

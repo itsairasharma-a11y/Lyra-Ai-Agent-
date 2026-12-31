@@ -68,6 +68,7 @@ import com.lyra.ai.core.tools.ToolCategory
 import com.lyra.ai.ui.components.IconTile
 import com.lyra.ai.ui.components.LyraTopBar
 import com.lyra.ai.ui.components.NeumorphicCard
+import com.lyra.ai.ui.components.ThemeCustomizationStudio
 import com.lyra.ai.ui.components.SectionHeader
 import com.lyra.ai.ui.components.ToggleRow
 import com.lyra.ai.ui.theme.LyraThemeTokens
@@ -365,36 +366,21 @@ fun SettingsScreen(
             if (appUpdatesSection != null) {
                 item { appUpdatesSection() }
             }
+            item { SectionHeader("APPEARANCE & CUSTOMIZE") }
             item {
-                NeumorphicCard(modifier = Modifier.fillMaxWidth(), contentPadding = 14.dp) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconTile(icon = Icons.Outlined.Palette, selected = false)
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column {
-                                Text("Theme", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-                                Text("Dark navy, Light blue, ya System", style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
-                            }
-                        }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            ThemeMode.entries.forEach { mode ->
-                                val selected = state.prefs.themeMode == mode
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .testTag("theme_mode_${mode.name.lowercase()}")
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(if (selected) palette.accentStart else palette.iconTile)
-                                        .clickable { viewModel.setThemeMode(mode) },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(mode.label, color = if (selected) Color.White else palette.textPrimary, style = MaterialTheme.typography.labelLarge)
-                                }
-                            }
-                        }
-                    }
-                }
+                ThemeCustomizationStudio(
+                    themeMode = state.prefs.themeMode,
+                    accentTheme = state.prefs.accentTheme,
+                    backgroundStyle = state.prefs.backgroundStyle,
+                    cornerStyle = state.prefs.cardCornerStyle,
+                    vividGlowEnabled = state.prefs.vividGlowEnabled,
+                    onThemeModeChange = viewModel::setThemeMode,
+                    onAccentThemeChange = viewModel::setAccentTheme,
+                    onBackgroundStyleChange = viewModel::setBackgroundStyle,
+                    onCornerStyleChange = viewModel::setCardCornerStyle,
+                    onVividGlowChange = viewModel::setVividGlowEnabled,
+                    onResetDefaults = viewModel::resetAppearance
+                )
             }
             item {
                 SettingsRowCard(

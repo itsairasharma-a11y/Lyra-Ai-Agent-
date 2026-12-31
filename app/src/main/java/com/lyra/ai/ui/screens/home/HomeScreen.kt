@@ -38,6 +38,7 @@ import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Mood
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -97,6 +98,7 @@ fun HomeScreen(
     onOpenJournal: () -> Unit,
     onOpenNotifications: () -> Unit,
     onPlayMusic: (String) -> Unit,
+    onOpenThemePicker: () -> Unit = {},
     updateBanner: (@Composable () -> Unit)? = null
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -134,15 +136,27 @@ fun HomeScreen(
             leftContentDescription = "Open side menu",
             onLeftClick = onOpenMenu,
             rightContent = {
-                RoundIconButton(
-                    icon = Icons.Outlined.Notifications,
-                    contentDescription = "Notifications",
-                    onClick = {
-                        if (FeatureFlags.ENABLE_NOTIFICATIONS_SCREEN) onOpenNotifications()
-                        else showStatusSheet = true
-                    },
-                    testTag = "home_bell_button"
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    RoundIconButton(
+                        icon = Icons.Outlined.Palette,
+                        contentDescription = "Theme and customize",
+                        tint = palette.accentPink,
+                        onClick = onOpenThemePicker,
+                        testTag = "home_theme_button"
+                    )
+                    RoundIconButton(
+                        icon = Icons.Outlined.Notifications,
+                        contentDescription = "Notifications",
+                        onClick = {
+                            if (FeatureFlags.ENABLE_NOTIFICATIONS_SCREEN) onOpenNotifications()
+                            else showStatusSheet = true
+                        },
+                        testTag = "home_bell_button"
+                    )
+                }
             }
         )
 

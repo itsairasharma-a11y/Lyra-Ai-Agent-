@@ -23,6 +23,9 @@ import com.lyra.ai.core.llm.GeminiClient
 import com.lyra.ai.core.security.ApiKeyStore
 import com.lyra.ai.core.voice.GeminiLiveClient
 import com.lyra.ai.core.voice.VoiceDiagnosticsLog
+import com.lyra.ai.ui.theme.LyraAccentTheme
+import com.lyra.ai.ui.theme.LyraBackgroundStyle
+import com.lyra.ai.ui.theme.LyraCornerStyle
 import com.lyra.ai.ui.theme.ThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -100,6 +103,11 @@ class SettingsViewModel(
         onLiveConfigChanged(true)
     }
     fun setThemeMode(mode: ThemeMode) = viewModelScope.launch { prefsRepo.setThemeMode(mode) }
+    fun setAccentTheme(theme: LyraAccentTheme) = viewModelScope.launch { prefsRepo.setAccentTheme(theme) }
+    fun setBackgroundStyle(style: LyraBackgroundStyle) = viewModelScope.launch { prefsRepo.setBackgroundStyle(style) }
+    fun setCardCornerStyle(style: LyraCornerStyle) = viewModelScope.launch { prefsRepo.setCardCornerStyle(style) }
+    fun setVividGlowEnabled(enabled: Boolean) = viewModelScope.launch { prefsRepo.setVividGlowEnabled(enabled) }
+    fun resetAppearance() = viewModelScope.launch { prefsRepo.resetAppearance() }
     fun setVoicePreset(preset: VoicePreset) = viewModelScope.launch {
         prefsRepo.setVoicePreset(preset)
         val recommendedStyle = when (preset) {

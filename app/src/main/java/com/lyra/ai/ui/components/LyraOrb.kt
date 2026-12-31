@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lyra.ai.ui.theme.LyraThemeTokens
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -66,6 +67,7 @@ fun LyraOrb(
     contentDescription: String = "LYRA glowing orb",
     onClick: (() -> Unit)? = null
 ) {
+    val palette = LyraThemeTokens.palette
     val infiniteTransition = rememberInfiniteTransition(label = "lyra_orb_idle")
     val pulse by infiniteTransition.animateFloat(
         initialValue = 0.92f,
@@ -116,18 +118,20 @@ fun LyraOrb(
             val baseRadius = (this.size.minDimension * 0.28f) * pulse
 
             // Outer ambient halo
+            val haloAlphaBoost = if (palette.vividGlow) 1.25f else 0.7f
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        Color(0xFF4BA8FF).copy(alpha = 0.42f + 0.15f * burstProgress),
-                        Color(0xFF2874FF).copy(alpha = 0.18f),
+                        palette.accentPurple.copy(alpha = ((0.44f + 0.16f * burstProgress) * haloAlphaBoost).coerceAtMost(0.68f)),
+                        palette.accentStart.copy(alpha = (0.24f * haloAlphaBoost).coerceAtMost(0.42f)),
+                        palette.accentEnd.copy(alpha = (0.10f * haloAlphaBoost).coerceAtMost(0.22f)),
                         Color.Transparent
                     ),
                     center = center,
-                    radius = baseRadius * (2.15f + 0.45f * burstProgress)
+                    radius = baseRadius * (2.25f + 0.48f * burstProgress)
                 ),
                 center = center,
-                radius = baseRadius * (2.15f + 0.45f * burstProgress)
+                radius = baseRadius * (2.25f + 0.48f * burstProgress)
             )
 
             // Starburst rays and dots when burst is active
@@ -145,18 +149,23 @@ fun LyraOrb(
                         center.x + (cos(dynamicAngle) * endR).toFloat(),
                         center.y + (sin(dynamicAngle) * endR).toFloat()
                     )
+                    val rayColor = when (idx % 3) {
+                        0 -> palette.cyanGlow
+                        1 -> palette.accentPurple
+                        else -> palette.accentPink
+                    }
                     drawLine(
-                        color = Color(0xFF7AD7FF).copy(alpha = 0.65f * burstProgress),
+                        color = rayColor.copy(alpha = 0.72f * burstProgress),
                         start = start,
                         end = end,
                         strokeWidth = (if (idx % 3 == 0) 2.2f else 1.2f) * density,
                         cap = StrokeCap.Round
                     )
                     drawCircle(
-                        color = if (idx % 4 == 0) Color(0xFFFFC93C) else Color(0xFFB3E8FF),
+                        color = if (idx % 4 == 0) palette.yellowBadge else palette.accentEnd,
                         radius = (if (idx % 3 == 0) 2.6f else 1.5f) * density * burstProgress,
                         center = end,
-                        alpha = 0.85f * burstProgress
+                        alpha = 0.9f * burstProgress
                     )
                 }
             }
@@ -164,10 +173,18 @@ fun LyraOrb(
             // Delicate orbital rings
             val ringRadius1 = baseRadius * (1.38f + 0.1f * burstProgress)
             drawCircle(
-                color = Color(0xFF7AD7FF).copy(alpha = 0.3f),
+                brush = Brush.sweepGradient(
+                    colors = listOf(
+                        palette.accentEnd.copy(alpha = 0.52f),
+                        palette.accentPurple.copy(alpha = 0.42f),
+                        palette.accentPink.copy(alpha = 0.42f),
+                        palette.accentEnd.copy(alpha = 0.52f)
+                    ),
+                    center = center
+                ),
                 radius = ringRadius1,
                 center = center,
-                style = Stroke(width = 1.2.dp.toPx())
+                style = Stroke(width = 1.4.dp.toPx())
             )
             val dotAngleRad = rotation * PI / 180.0
             val orbitDotPos = Offset(
@@ -176,7 +193,7 @@ fun LyraOrb(
             )
             drawCircle(
                 color = Color.White,
-                radius = 3.5.dp.toPx(),
+                radius = 3.8.dp.toPx(),
                 center = orbitDotPos
             )
 
@@ -185,16 +202,16 @@ fun LyraOrb(
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        Color(0xFFFFFFFF),
-                        Color(0xFF9BE6FF),
-                        Color(0xFF3B9BFF),
-                        Color(0xFF1A58C7)
+                        Color.White,
+                        palette.cyanGlow,
+                        palette.accentStart,
+                        palette.accentPurple
                     ),
                     center = Offset(
                         center.x - sphereRadius * 0.22f,
                         center.y - sphereRadius * 0.24f
                     ),
-                    radius = sphereRadius * 1.25f
+                    radius = sphereRadius * 1.28f
                 ),
                 radius = sphereRadius,
                 center = center
@@ -202,7 +219,7 @@ fun LyraOrb(
 
             // Specular highlight arc
             drawCircle(
-                color = Color.White.copy(alpha = 0.45f),
+                color = Color.White.copy(alpha = 0.48f),
                 radius = sphereRadius * 0.34f,
                 center = Offset(
                     center.x - sphereRadius * 0.26f,
@@ -221,6 +238,12 @@ fun LyraOrb(
                 val angleRad = angleDeg * PI / 180.0
                 val x = (cos(angleRad) * orbitRadiusPx).roundToInt()
                 val y = (sin(angleRad) * orbitRadiusPx).roundToInt()
+                val chipAccent = when (index % 4) {
+                    0 -> palette.cyanGlow
+                    1 -> palette.accentPurple
+                    2 -> palette.accentPink
+                    else -> palette.accentEnd
+                }
                 Column(
                     modifier = Modifier
                         .offset { IntOffset(x, y) }
@@ -231,21 +254,21 @@ fun LyraOrb(
                         modifier = Modifier
                             .size(44.dp)
                             .clip(CircleShape)
-                            .background(Color(0xFF19224A).copy(alpha = 0.92f))
-                            .border(1.2.dp, Color(0xFF7AD7FF).copy(alpha = 0.7f), CircleShape),
+                            .background(palette.cardSurface.copy(alpha = 0.94f))
+                            .border(1.3.dp, chipAccent.copy(alpha = 0.78f), CircleShape),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = feature.icon,
                             contentDescription = feature.label,
-                            tint = Color(0xFF9CE3FF),
+                            tint = chipAccent,
                             modifier = Modifier.size(21.dp)
                         )
                     }
                     Spacer(modifier = Modifier.height(3.dp))
                     Text(
                         text = feature.label,
-                        color = Color.White,
+                        color = palette.textPrimary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         style = MaterialTheme.typography.labelSmall
@@ -268,6 +291,7 @@ private data class StarSpec(
 fun StarfieldBackground(
     modifier: Modifier = Modifier
 ) {
+    val palette = LyraThemeTokens.palette
     val stars = remember {
         val rng = Random(42)
         List(58) {
@@ -296,18 +320,23 @@ fun StarfieldBackground(
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
-                    listOf(Color(0xFF0E1430), Color(0xFF161D40), Color(0xFF232F60))
+                    listOf(palette.bgTop, palette.bgMid, palette.bgBottom)
                 )
             )
     ) {
         stars.forEachIndexed { idx, star ->
             val y = ((star.yFraction - phase * star.speed * 10f) % 1f + 1f) % 1f
             val twinkle = 0.65f + 0.35f * sin((phase * 2 * PI + idx).toDouble()).toFloat()
+            val starColor = when {
+                idx % 9 == 0 -> palette.yellowBadge
+                idx % 5 == 0 -> palette.accentPink
+                else -> palette.cyanGlow
+            }
             drawCircle(
-                color = if (idx % 9 == 0) Color(0xFFFFE599) else Color(0xFFDCEEFF),
+                color = starColor,
                 radius = star.radiusDp.dp.toPx(),
                 center = Offset(star.xFraction * size.width, y * size.height),
-                alpha = star.alphaBase * twinkle
+                alpha = star.alphaBase * twinkle * (if (palette.isDark) 0.9f else 0.5f)
             )
         }
     }

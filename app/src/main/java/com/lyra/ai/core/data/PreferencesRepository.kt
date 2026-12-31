@@ -15,6 +15,9 @@ import com.lyra.ai.core.llm.LlmProviderType
 import com.lyra.ai.core.update.UpdateConfig
 import com.lyra.ai.core.update.UpdateSourceMode
 import com.lyra.ai.core.voice.GeminiLiveClient
+import com.lyra.ai.ui.theme.LyraAccentTheme
+import com.lyra.ai.ui.theme.LyraBackgroundStyle
+import com.lyra.ai.ui.theme.LyraCornerStyle
 import com.lyra.ai.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -66,6 +69,10 @@ data class UserPrefs(
     val language: LyraLanguage = LyraLanguage.HINGLISH,
     val persona: String = "You are LYRA, a helpful, warm, loyal native Android AI assistant created for the user. Never pretend to be a chatbot; speak like a capable personal assistant.",
     val themeMode: ThemeMode = ThemeMode.DARK,
+    val accentTheme: LyraAccentTheme = LyraAccentTheme.AURORA,
+    val backgroundStyle: LyraBackgroundStyle = LyraBackgroundStyle.AURORA_GLOW,
+    val cardCornerStyle: LyraCornerStyle = LyraCornerStyle.ROUNDED,
+    val vividGlowEnabled: Boolean = true,
     val onboardingCompleted: Boolean = false,
     val onboardingLastPage: Int = 0,
     val narrationMuted: Boolean = false,
@@ -148,6 +155,10 @@ class PreferencesRepository(private val context: Context) {
             language = LyraLanguage.entries.firstOrNull { it.name == p[KEY_LANGUAGE] } ?: LyraLanguage.HINGLISH,
             persona = p[KEY_PERSONA] ?: UserPrefs().persona,
             themeMode = ThemeMode.entries.firstOrNull { it.name == p[KEY_THEME_MODE] } ?: ThemeMode.DARK,
+            accentTheme = LyraAccentTheme.entries.firstOrNull { it.name == p[KEY_ACCENT_THEME] } ?: LyraAccentTheme.AURORA,
+            backgroundStyle = LyraBackgroundStyle.entries.firstOrNull { it.name == p[KEY_BG_STYLE] } ?: LyraBackgroundStyle.AURORA_GLOW,
+            cardCornerStyle = LyraCornerStyle.entries.firstOrNull { it.name == p[KEY_CORNER_STYLE] } ?: LyraCornerStyle.ROUNDED,
+            vividGlowEnabled = p[KEY_VIVID_GLOW] ?: true,
             onboardingCompleted = p[KEY_ONBOARDING_DONE] ?: false,
             onboardingLastPage = p[KEY_ONBOARDING_PAGE] ?: 0,
             narrationMuted = p[KEY_NARRATION_MUTED] ?: false,
@@ -215,6 +226,17 @@ class PreferencesRepository(private val context: Context) {
     suspend fun setLanguage(lang: LyraLanguage) = editPrefs { it[KEY_LANGUAGE] = lang.name }
     suspend fun setPersona(persona: String) = editPrefs { it[KEY_PERSONA] = persona.trim() }
     suspend fun setThemeMode(mode: ThemeMode) = editPrefs { it[KEY_THEME_MODE] = mode.name }
+    suspend fun setAccentTheme(theme: LyraAccentTheme) = editPrefs { it[KEY_ACCENT_THEME] = theme.name }
+    suspend fun setBackgroundStyle(style: LyraBackgroundStyle) = editPrefs { it[KEY_BG_STYLE] = style.name }
+    suspend fun setCardCornerStyle(style: LyraCornerStyle) = editPrefs { it[KEY_CORNER_STYLE] = style.name }
+    suspend fun setVividGlowEnabled(enabled: Boolean) = editPrefs { it[KEY_VIVID_GLOW] = enabled }
+    suspend fun resetAppearance() = editPrefs {
+        it[KEY_THEME_MODE] = ThemeMode.DARK.name
+        it[KEY_ACCENT_THEME] = LyraAccentTheme.AURORA.name
+        it[KEY_BG_STYLE] = LyraBackgroundStyle.AURORA_GLOW.name
+        it[KEY_CORNER_STYLE] = LyraCornerStyle.ROUNDED.name
+        it[KEY_VIVID_GLOW] = true
+    }
     suspend fun setOnboardingCompleted(done: Boolean) = editPrefs { it[KEY_ONBOARDING_DONE] = done }
     suspend fun setOnboardingLastPage(page: Int) = editPrefs { it[KEY_ONBOARDING_PAGE] = page.coerceIn(0, 5) }
     suspend fun setNarrationMuted(muted: Boolean) = editPrefs { it[KEY_NARRATION_MUTED] = muted }
@@ -357,6 +379,10 @@ class PreferencesRepository(private val context: Context) {
         private val KEY_LANGUAGE = stringPreferencesKey("language")
         private val KEY_PERSONA = stringPreferencesKey("persona")
         private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
+        private val KEY_ACCENT_THEME = stringPreferencesKey("accent_theme")
+        private val KEY_BG_STYLE = stringPreferencesKey("bg_style")
+        private val KEY_CORNER_STYLE = stringPreferencesKey("corner_style")
+        private val KEY_VIVID_GLOW = booleanPreferencesKey("vivid_glow_enabled")
         private val KEY_ONBOARDING_DONE = booleanPreferencesKey("onboarding_completed")
         private val KEY_ONBOARDING_PAGE = intPreferencesKey("onboarding_last_page")
         private val KEY_NARRATION_MUTED = booleanPreferencesKey("narration_muted")

@@ -18,11 +18,21 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.rememberDrawerState
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -60,6 +70,7 @@ import com.lyra.ai.ui.components.LyraRoute
 import com.lyra.ai.ui.components.RainbowGlowBorderOverlay
 import com.lyra.ai.ui.components.SafetyApprovalBanner
 import com.lyra.ai.ui.components.SettingsAppUpdatesSection
+import com.lyra.ai.ui.components.ThemeCustomizationStudio
 import com.lyra.ai.ui.components.UpdateBottomSheet
 import com.lyra.ai.ui.components.UpdateSourceConfigDialog
 import com.lyra.ai.ui.screens.SplashScreen
@@ -87,10 +98,15 @@ import com.lyra.ai.ui.screens.terminal.TerminalViewModel
 import com.lyra.ai.ui.screens.touchguard.TouchGuardScreen
 import com.lyra.ai.ui.screens.yaadein.YaadeinScreen
 import com.lyra.ai.ui.screens.yaadein.YaadeinViewModel
+import com.lyra.ai.ui.theme.LyraAccentTheme
+import com.lyra.ai.ui.theme.LyraBackgroundStyle
+import com.lyra.ai.ui.theme.LyraCornerStyle
 import com.lyra.ai.ui.theme.LyraTheme
+import com.lyra.ai.ui.theme.LyraThemeTokens
 import com.lyra.ai.ui.theme.ThemeMode
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LyraAppRoot(
     container: AppContainer,
@@ -104,6 +120,10 @@ fun LyraAppRoot(
     val codingState by container.codingAssistant.state.collectAsStateWithLifecycle()
     val keyVersion by container.apiKeyStore.keyVersion.collectAsStateWithLifecycle()
     val themeMode = prefs?.themeMode ?: ThemeMode.DARK
+    val accentTheme = prefs?.accentTheme ?: LyraAccentTheme.AURORA
+    val backgroundStyle = prefs?.backgroundStyle ?: LyraBackgroundStyle.AURORA_GLOW
+    val cardCornerStyle = prefs?.cardCornerStyle ?: LyraCornerStyle.ROUNDED
+    val vividGlowEnabled = prefs?.vividGlowEnabled ?: true
     val isLiveActive = liveSnapshot.state in setOf(
         LiveVoiceState.CONNECTING,
         LiveVoiceState.LISTENING,
@@ -113,6 +133,7 @@ fun LyraAppRoot(
     val isBusyLiveOrBuild = isLiveActive || codingState.running
     var showUpdateSheet by remember { mutableStateOf(false) }
     var showUpdateSourceDialog by remember { mutableStateOf(false) }
+    var showThemeSheet by remember { mutableStateOf(false) }
     var openSheetAfterManualCheck by remember { mutableStateOf(false) }
     val maskedUpdateToken = remember(keyVersion) {
         container.apiKeyStore.getMaskedGithubUpdateToken()
@@ -197,7 +218,13 @@ fun LyraAppRoot(
     val settingsVm: SettingsViewModel = viewModel(factory = factory)
     val terminalVm: TerminalViewModel = viewModel(factory = factory)
 
-    LyraTheme(themeMode = themeMode) {
+    LyraTheme(
+        themeMode = themeMode,
+        accentTheme = accentTheme,
+        backgroundStyle = backgroundStyle,
+        cornerStyle = cardCornerStyle,
+        vividGlowEnabled = vividGlowEnabled
+    ) {
         val navController = rememberNavController()
         val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
         val scope = rememberCoroutineScope()
@@ -474,6 +501,7 @@ fun LyraAppRoot(
                                                 PlayMusicTool(container.prefsRepo).execute(context, mapOf("query" to query))
                                             }
                                         },
+                                        onOpenThemePicker = { showThemeSheet = true },
                                         updateBanner = if (FeatureFlags.ENABLE_IN_APP_UPDATES) {
                                             {
                                                 HomeUpdateBanner(
@@ -796,6 +824,40 @@ fun LyraAppRoot(
                             },
                             onClearToken = { container.appUpdateManager.clearGithubToken() }
                         )
+                    }
+
+                    if (showThemeSheet) {
+                        val sheetPalette = LyraThemeTokens.palette
+                        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+                        ModalBottomSheet(
+                            onDismissRequest = { showThemeSheet = false },
+                            sheetState = sheetState,
+                            containerColor = sheetPalette.bgMid,
+                            contentColor = sheetPalette.textPrimary
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(horizontal = 16.dp)
+                                    .navigationBarsPadding()
+                            ) {
+                                ThemeCustomizationStudio(
+                                    themeMode = themeMode,
+                                    accentTheme = accentTheme,
+                                    backgroundStyle = backgroundStyle,
+                                    cornerStyle = cardCornerStyle,
+                                    vividGlowEnabled = vividGlowEnabled,
+                                    onThemeModeChange = settingsVm::setThemeMode,
+                                    onAccentThemeChange = settingsVm::setAccentTheme,
+                                    onBackgroundStyleChange = settingsVm::setBackgroundStyle,
+                                    onCornerStyleChange = settingsVm::setCardCornerStyle,
+                                    onVividGlowChange = settingsVm::setVividGlowEnabled,
+                                    onResetDefaults = settingsVm::resetAppearance
+                                )
+                                Spacer(modifier = Modifier.height(16.dp))
+                            }
+                        }
                     }
                 }
             }

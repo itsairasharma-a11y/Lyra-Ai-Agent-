@@ -56,6 +56,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lyra.ai.ui.theme.LyraBackgroundStyle
 import com.lyra.ai.ui.theme.LyraThemeTokens
 
 @Composable
@@ -64,6 +65,7 @@ fun LyraBackground(
     content: @Composable BoxScope.() -> Unit
 ) {
     val palette = LyraThemeTokens.palette
+    val glowScale = if (palette.vividGlow) 1.35f else 0.55f
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -75,31 +77,94 @@ fun LyraBackground(
                 )
             )
             .drawBehind {
-                // Soft ambient aurora glows behind content
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            palette.accentPurple.copy(alpha = if (palette.isDark) 0.18f else 0.12f),
-                            Color.Transparent
-                        ),
-                        center = Offset(size.width * 0.9f, size.height * 0.08f),
-                        radius = size.width * 0.85f
-                    ),
-                    center = Offset(size.width * 0.9f, size.height * 0.08f),
-                    radius = size.width * 0.85f
-                )
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            palette.accentEnd.copy(alpha = if (palette.isDark) 0.14f else 0.10f),
-                            Color.Transparent
-                        ),
-                        center = Offset(size.width * 0.12f, size.height * 0.88f),
-                        radius = size.width * 0.8f
-                    ),
-                    center = Offset(size.width * 0.12f, size.height * 0.88f),
-                    radius = size.width * 0.8f
-                )
+                when (palette.bgStyle) {
+                    LyraBackgroundStyle.AURORA_GLOW -> {
+                        val a1 = ((if (palette.isDark) 0.24f else 0.16f) * glowScale).coerceAtMost(0.42f)
+                        val a2 = ((if (palette.isDark) 0.20f else 0.14f) * glowScale).coerceAtMost(0.36f)
+                        val a3 = ((if (palette.isDark) 0.14f else 0.10f) * glowScale).coerceAtMost(0.28f)
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(palette.accentPurple.copy(alpha = a1), Color.Transparent),
+                                center = Offset(size.width * 0.90f, size.height * 0.08f),
+                                radius = size.width * 0.90f
+                            ),
+                            center = Offset(size.width * 0.90f, size.height * 0.08f),
+                            radius = size.width * 0.90f
+                        )
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(palette.accentEnd.copy(alpha = a2), Color.Transparent),
+                                center = Offset(size.width * 0.10f, size.height * 0.86f),
+                                radius = size.width * 0.88f
+                            ),
+                            center = Offset(size.width * 0.10f, size.height * 0.86f),
+                            radius = size.width * 0.88f
+                        )
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(palette.accentPink.copy(alpha = a3), Color.Transparent),
+                                center = Offset(size.width * 0.55f, size.height * 0.45f),
+                                radius = size.width * 0.72f
+                            ),
+                            center = Offset(size.width * 0.55f, size.height * 0.45f),
+                            radius = size.width * 0.72f
+                        )
+                    }
+                    LyraBackgroundStyle.VIBRANT_MESH -> {
+                        val a1 = ((if (palette.isDark) 0.30f else 0.22f) * glowScale).coerceAtMost(0.50f)
+                        val a2 = ((if (palette.isDark) 0.26f else 0.19f) * glowScale).coerceAtMost(0.44f)
+                        val a3 = ((if (palette.isDark) 0.24f else 0.17f) * glowScale).coerceAtMost(0.40f)
+                        val a4 = ((if (palette.isDark) 0.22f else 0.15f) * glowScale).coerceAtMost(0.38f)
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(palette.accentStart.copy(alpha = a1), Color.Transparent),
+                                center = Offset(size.width * 0.08f, size.height * 0.08f),
+                                radius = size.width * 0.85f
+                            ),
+                            center = Offset(size.width * 0.08f, size.height * 0.08f),
+                            radius = size.width * 0.85f
+                        )
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(palette.accentPurple.copy(alpha = a2), Color.Transparent),
+                                center = Offset(size.width * 0.94f, size.height * 0.22f),
+                                radius = size.width * 0.88f
+                            ),
+                            center = Offset(size.width * 0.94f, size.height * 0.22f),
+                            radius = size.width * 0.88f
+                        )
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(palette.accentPink.copy(alpha = a3), Color.Transparent),
+                                center = Offset(size.width * 0.88f, size.height * 0.86f),
+                                radius = size.width * 0.85f
+                            ),
+                            center = Offset(size.width * 0.88f, size.height * 0.86f),
+                            radius = size.width * 0.85f
+                        )
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(palette.accentEnd.copy(alpha = a4), Color.Transparent),
+                                center = Offset(size.width * 0.12f, size.height * 0.72f),
+                                radius = size.width * 0.82f
+                            ),
+                            center = Offset(size.width * 0.12f, size.height * 0.72f),
+                            radius = size.width * 0.82f
+                        )
+                    }
+                    LyraBackgroundStyle.CLEAN_MINIMAL -> {
+                        val subtle = if (palette.vividGlow) 0.08f else 0.04f
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(palette.accentStart.copy(alpha = subtle), Color.Transparent),
+                                center = Offset(size.width * 0.85f, size.height * 0.10f),
+                                radius = size.width * 0.75f
+                            ),
+                            center = Offset(size.width * 0.85f, size.height * 0.10f),
+                            radius = size.width * 0.75f
+                        )
+                    }
+                }
             },
         content = content
     )
@@ -108,13 +173,14 @@ fun LyraBackground(
 @Composable
 fun NeumorphicCard(
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 22.dp,
+    cornerRadius: Dp? = null,
     contentPadding: Dp = 16.dp,
     onClick: (() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit
 ) {
     val palette = LyraThemeTokens.palette
-    val shape = RoundedCornerShape(cornerRadius)
+    val effectiveCorner = cornerRadius ?: palette.cardCornerDp
+    val shape = RoundedCornerShape(effectiveCorner)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -122,19 +188,28 @@ fun NeumorphicCard(
         animationSpec = spring(dampingRatio = 0.65f, stiffness = 500f),
         label = "card_press_scale"
     )
+    val glowAlpha = if (palette.vividGlow) {
+        if (palette.isDark) 0.24f else 0.14f
+    } else {
+        if (palette.isDark) 0.08f else 0.05f
+    }
+    val borderWidth = if (palette.vividGlow) 1.2.dp else 0.9.dp
+    val borderAlphaStart = if (palette.vividGlow) (if (palette.isDark) 0.56f else 0.42f) else (if (palette.isDark) 0.24f else 0.18f)
+    val borderAlphaEnd = if (palette.vividGlow) (if (palette.isDark) 0.44f else 0.30f) else (if (palette.isDark) 0.16f else 0.12f)
+
     val baseModifier = modifier
         .scale(scale)
         .drawBehind {
-            val radiusPx = cornerRadius.toPx()
+            val radiusPx = effectiveCorner.toPx()
             drawRoundRect(
-                color = palette.cardShadow.copy(alpha = if (palette.isDark) 0.6f else 0.35f),
+                color = palette.cardShadow.copy(alpha = if (palette.isDark) 0.62f else 0.36f),
                 topLeft = Offset(3.dp.toPx(), 5.dp.toPx()),
                 size = size,
                 cornerRadius = CornerRadius(radiusPx, radiusPx)
             )
             drawRoundRect(
-                color = palette.accentStart.copy(alpha = if (palette.isDark) 0.14f else 0.08f),
-                topLeft = Offset((-1).dp.toPx(), (-1).dp.toPx()),
+                color = palette.accentStart.copy(alpha = glowAlpha),
+                topLeft = Offset((-1.5f).dp.toPx(), (-1.5f).dp.toPx()),
                 size = size,
                 cornerRadius = CornerRadius(radiusPx, radiusPx)
             )
@@ -149,11 +224,12 @@ fun NeumorphicCard(
             )
         )
         .border(
-            width = 1.dp,
+            width = borderWidth,
             brush = Brush.linearGradient(
                 colors = listOf(
-                    palette.accentEnd.copy(alpha = if (palette.isDark) 0.36f else 0.28f),
-                    palette.accentPurple.copy(alpha = if (palette.isDark) 0.28f else 0.20f)
+                    palette.accentEnd.copy(alpha = borderAlphaStart),
+                    palette.accentPurple.copy(alpha = borderAlphaEnd),
+                    palette.accentPink.copy(alpha = if (palette.vividGlow) borderAlphaEnd * 0.85f else 0f)
                 )
             ),
             shape = shape
