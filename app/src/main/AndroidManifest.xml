@@ -130,6 +130,12 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- LYRA Skill Engine monitored execution foreground service -->
+        <service
+            android:name="com.lyra.ai.core.skills.runtime.SkillExecutionService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <!-- Default Digital Assistant (ROLE_ASSISTANT) services -->
         <service
             android:name="com.lyra.ai.core.assistant.LyraVoiceInteractionService"

@@ -101,6 +101,8 @@ import com.lyra.ai.ui.screens.settings.SkillsSettingsScreen
 import com.lyra.ai.ui.screens.settings.TypingSettingsScreen
 import com.lyra.ai.ui.screens.settings.UpdatesSettingsScreen
 import com.lyra.ai.ui.screens.settings.VoiceEngineScreen
+import com.lyra.ai.ui.screens.skills.SkillCenterScreen
+import com.lyra.ai.ui.screens.skills.SkillCenterViewModel
 import com.lyra.ai.ui.screens.terminal.TerminalScreen
 import com.lyra.ai.ui.screens.terminal.TerminalViewModel
 import com.lyra.ai.ui.screens.touchguard.TouchGuardScreen
@@ -213,6 +215,8 @@ fun LyraAppRoot(
                         ) as T
                     modelClass.isAssignableFrom(TerminalViewModel::class.java) ->
                         TerminalViewModel(container.termuxBridge, container.database.lyraDao(), container.safetyGate) as T
+                    modelClass.isAssignableFrom(SkillCenterViewModel::class.java) ->
+                        SkillCenterViewModel(container.skillEngineCoordinator) as T
                     else -> error("Unknown ViewModel class: ${modelClass.name}")
                 }
             }
@@ -225,6 +229,7 @@ fun LyraAppRoot(
     val yaadeinVm: YaadeinViewModel = viewModel(factory = factory)
     val settingsVm: SettingsViewModel = viewModel(factory = factory)
     val terminalVm: TerminalViewModel = viewModel(factory = factory)
+    val skillCenterVm: SkillCenterViewModel = viewModel(factory = factory)
     val chatUiState by chatVm.uiState.collectAsStateWithLifecycle()
 
     LyraTheme(
@@ -675,6 +680,9 @@ fun LyraAppRoot(
                                             onOpenSkills = {
                                                 navController.navigate(LyraRoute.SETTINGS_SKILLS.route) { launchSingleTop = true }
                                             },
+                                            onOpenSkillCenter = {
+                                                navController.navigate(LyraRoute.SKILL_CENTER.route) { launchSingleTop = true }
+                                            },
                                             onOpenTouchGuard = {
                                                 navController.navigate(LyraRoute.TOUCH_GUARD.route) { launchSingleTop = true }
                                             },
@@ -728,6 +736,9 @@ fun LyraAppRoot(
                                     Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
                                         SkillsSettingsScreen(
                                             viewModel = settingsVm,
+                                            onOpenSkillEngine = {
+                                                navController.navigate(LyraRoute.SKILL_CENTER.route) { launchSingleTop = true }
+                                            },
                                             onBack = { navController.popBackStack() }
                                         )
                                     }
@@ -860,9 +871,18 @@ fun LyraAppRoot(
                                             termuxBridge = container.termuxBridge,
                                             prefsRepo = container.prefsRepo,
                                             onOpenMenu = { scope.launch { drawerState.open() } },
-                                            onOpenTerminal = {
-                                                navController.navigate(LyraRoute.TERMINAL.route) { launchSingleTop = true }
-                                            }
+                                                onOpenTerminal = {
+                                                    navController.navigate(LyraRoute.TERMINAL.route) { launchSingleTop = true }
+                                                }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.SKILL_CENTER.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        SkillCenterScreen(
+                                            viewModel = skillCenterVm,
+                                            onBack = { navController.popBackStack() }
                                         )
                                     }
                                 }

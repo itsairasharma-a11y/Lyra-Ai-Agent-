@@ -73,6 +73,7 @@ fun SettingsScreen(
     onOpenTerminal: () -> Unit,
     onOpenNotifications: () -> Unit,
     onOpenSkills: () -> Unit,
+    onOpenSkillCenter: () -> Unit,
     onOpenTouchGuard: () -> Unit,
     onOpenDataBackup: () -> Unit,
     onOpenActionLog: () -> Unit,
@@ -258,6 +259,15 @@ fun SettingsScreen(
                         onClick = onOpenNotifications
                     )
                 }
+            }
+            item {
+                SettingsRowCard(
+                    title = "LYRA Skill Engine",
+                    subtitle = "GitHub discovery, ZIP/URL import, security scan & monitor",
+                    icon = Icons.Outlined.AutoAwesome,
+                    testTag = "settings_skill_center_row",
+                    onClick = onOpenSkillCenter
+                )
             }
             item {
                 SettingsRowCard(

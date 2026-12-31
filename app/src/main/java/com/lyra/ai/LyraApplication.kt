@@ -212,6 +212,21 @@ class AppContainer(application: Application) {
         register(RunRoutineMacroTool(productivityStore))
     }
 
+    val skillEngineCoordinator by lazy {
+        com.lyra.ai.core.skills.SkillEngineCoordinator(
+            context = application,
+            apiKeyStore = apiKeyStore,
+            prefsRepo = prefsRepo,
+            llmRouter = llmRouter,
+            termuxBridge = termuxBridge,
+            shizukuBridge = shizukuBridge,
+            safetyGate = safetyGate,
+            toolRegistry = toolRegistry,
+            memoryStore = memoryStore,
+            unifiedMemory = unifiedMemory
+        )
+    }
+
     val taskPlanner = TaskPlanner(toolRegistry, llmRouter, prefsRepo, apiKeyStore)
     val orchestrator = AgentOrchestrator(
         context = application,
@@ -230,8 +245,13 @@ class AppContainer(application: Application) {
             screenControllerRouter.cancelActiveAction()
             agenticRunner.stop()
             codingAssistant.stop()
+            skillEngineCoordinator.executionController.emergencyStopAll()
         }
     )
+
+    init {
+        skillEngineCoordinator.registerGeminiTools()
+    }
 
     // Single central brain shared identically by BOTH Gemini Chat and Gemini Live Voice
     val unifiedBrain = LyraUnifiedBrain(

@@ -204,6 +204,30 @@ class ApiKeyStore(context: Context) {
     fun hasGithubUpdateToken(): Boolean =
         hasProviderKey(GITHUB_UPDATE_TOKEN_ID)
 
+    suspend fun saveSkillGithubToken(token: String): Result<String> =
+        saveProviderKeyResult(GITHUB_SKILL_TOKEN_ID, token)
+
+    suspend fun getSkillGithubToken(): String? =
+        getProviderKey(GITHUB_SKILL_TOKEN_ID)
+
+    fun getMaskedSkillGithubToken(): String? =
+        getMaskedProviderKey(GITHUB_SKILL_TOKEN_ID)
+
+    fun hasSkillGithubToken(): Boolean =
+        hasProviderKey(GITHUB_SKILL_TOKEN_ID)
+
+    suspend fun saveSkillSecret(skillId: String, keyName: String, value: String): Result<String> {
+        val safeId = skillId.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val safeKey = keyName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return saveProviderKeyResult("skill_secret_${safeId}_$safeKey", value)
+    }
+
+    suspend fun getSkillSecret(skillId: String, keyName: String): String? {
+        val safeId = skillId.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val safeKey = keyName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return getProviderKey("skill_secret_${safeId}_$safeKey")
+    }
+
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "lyra_ai_master_aes_key"
@@ -212,5 +236,6 @@ class ApiKeyStore(context: Context) {
         private const val KEY_GEMINI_ENC = "gemini_api_key_enc"
         private const val KEY_GEMINI_LAST4 = "gemini_api_key_last4"
         private const val GITHUB_UPDATE_TOKEN_ID = "github_update_pat"
+        private const val GITHUB_SKILL_TOKEN_ID = "github_skill_engine_pat"
     }
 }

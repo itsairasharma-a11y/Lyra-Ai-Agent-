@@ -282,6 +282,7 @@ fun AssistantSettingsScreen(
 @Composable
 fun SkillsSettingsScreen(
     viewModel: SettingsViewModel,
+    onOpenSkillEngine: () -> Unit = {},
     onBack: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -293,6 +294,16 @@ fun SkillsSettingsScreen(
         onDismissStatus = viewModel::clearStatus,
         onBack = onBack
     ) {
+        item { SectionHeader("DYNAMIC SKILL ECOSYSTEM") }
+        item {
+            SettingsRowCard(
+                title = "Open LYRA Skill Engine",
+                subtitle = "GitHub discovery, Marketplace, Security Center, Execution Monitor & Studio",
+                icon = Icons.Outlined.Extension,
+                testTag = "settings_skills_open_engine",
+                onClick = onOpenSkillEngine
+            )
+        }
         item { SectionHeader("LOCAL TOOL CATEGORIES") }
         ToolCategory.entries.filter { it.canDisable }.forEach { cat ->
             item(key = "cat_${cat.name}") {
