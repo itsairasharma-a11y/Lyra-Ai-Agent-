@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Menu
@@ -72,6 +73,7 @@ import com.lyra.ai.core.data.PreferencesRepository
 import com.lyra.ai.core.llm.GeminiClient
 import com.lyra.ai.core.security.ApiKeyStore
 import com.lyra.ai.ui.components.GradientButton
+import com.lyra.ai.ui.components.LyraLoadChip
 import com.lyra.ai.ui.components.LyraTopBar
 import com.lyra.ai.ui.components.NeumorphicCard
 import com.lyra.ai.ui.components.RoundIconButton
@@ -236,14 +238,17 @@ fun ScanScreen(
 
                     if (isAnalyzing) {
                         Box(
-                            modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.5f)),
                             contentAlignment = Alignment.Center
                         ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                CircularProgressIndicator(color = palette.accentEnd)
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Text("Gemini dekh rahi hai...", color = Color.White, fontWeight = FontWeight.Bold)
-                            }
+                            LyraLoadChip(
+                                label = "Gemini dekh rahi hai",
+                                icon = Icons.Outlined.AutoAwesome,
+                                accentStart = palette.accentStart,
+                                accentEnd = palette.accentEnd,
+                                animateIconSpin = true,
+                                testTag = "scan_analyzing_load_chip"
+                            )
                         }
                     }
                 }

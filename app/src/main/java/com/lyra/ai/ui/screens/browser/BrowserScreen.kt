@@ -48,7 +48,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lyra.ai.core.browser.BrowserController
+import com.lyra.ai.ui.components.LyraLoadChip
 import com.lyra.ai.ui.components.LyraTopBar
+import com.lyra.ai.ui.components.ShimmerLoadingBar
 import com.lyra.ai.ui.theme.LyraThemeTokens
 import org.json.JSONTokener
 
@@ -135,11 +137,20 @@ fun BrowserScreen(
             }
         }
 
-        if (browserState.isLoading) {
-            LinearProgressIndicator(
-                modifier = Modifier.fillMaxWidth().height(2.dp),
-                color = palette.accentEnd
-            )
+        androidx.compose.animation.AnimatedVisibility(visible = browserState.isLoading) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(4.dp)
+            ) {
+                ShimmerLoadingBar(height = 3.dp)
+                LyraLoadChip(
+                    label = "Page load ho raha hai",
+                    accentStart = palette.accentStart,
+                    accentEnd = palette.cyanGlow,
+                    compact = true,
+                    testTag = "browser_loading_chip"
+                )
+            }
         }
 
         AndroidView(

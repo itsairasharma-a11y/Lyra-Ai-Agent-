@@ -77,10 +77,13 @@ import com.lyra.ai.core.tools.SubTaskStatus
 import com.lyra.ai.core.tools.TaskItemUiState
 import com.lyra.ai.core.voice.LiveVoiceState
 import com.lyra.ai.core.voice.LyraLiveService
+import com.lyra.ai.ui.components.LyraLoadChip
 import com.lyra.ai.ui.components.LyraOrb
 import com.lyra.ai.ui.components.LyraTopBar
 import com.lyra.ai.ui.components.NeumorphicCard
+import com.lyra.ai.ui.components.PulsingStatusDot
 import com.lyra.ai.ui.components.RoundIconButton
+import com.lyra.ai.ui.components.ShimmerLoadingBar
 import com.lyra.ai.ui.components.YellowBadge
 import com.lyra.ai.ui.theme.LyraThemeTokens
 import java.text.SimpleDateFormat
@@ -244,32 +247,54 @@ fun HomeScreen(
                     liveSnapshot.state == LiveVoiceState.ERROR -> palette.error
                     else -> palette.accentEnd
                 }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(50))
-                        .clickable(onClick = {
-                            if (state.hasActiveKey) onOpenCalling()
-                            else onOpenVoiceEngine()
-                        })
-                        .padding(vertical = 4.dp, horizontal = 2.dp)
-                        .testTag("home_live_status_chip")
-                ) {
-                    Box(
+                val isLiveBusy = liveSnapshot.isServiceRunning && liveSnapshot.state in setOf(
+                    LiveVoiceState.CONNECTING,
+                    LiveVoiceState.LISTENING,
+                    LiveVoiceState.THINKING,
+                    LiveVoiceState.SPEAKING
+                )
+                if (isLiveBusy) {
+                    LyraLoadChip(
+                        label = statusLine.removeSuffix("..."),
+                        accentStart = statusDotColor,
+                        accentEnd = palette.accentEnd,
+                        showWaveDots = true,
+                        compact = true,
                         modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(statusDotColor)
+                            .minimumInteractiveComponentSize()
+                            .clickable(onClick = {
+                                if (state.hasActiveKey) onOpenCalling()
+                                else onOpenVoiceEngine()
+                            }),
+                        testTag = "home_live_status_chip"
                     )
-                    Text(
-                        text = statusLine,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.textSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(50))
+                            .clickable(onClick = {
+                                if (state.hasActiveKey) onOpenCalling()
+                                else onOpenVoiceEngine()
+                            })
+                            .padding(vertical = 4.dp, horizontal = 2.dp)
+                            .testTag("home_live_status_chip")
+                    ) {
+                        PulsingStatusDot(
+                            color = statusDotColor,
+                            active = state.hasActiveKey,
+                            size = 7.dp
+                        )
+                        Text(
+                            text = statusLine,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
 
@@ -681,6 +706,10 @@ private fun LiveTaskChecklistCard(
                         Icon(Icons.Outlined.Close, contentDescription = "Close checklist", tint = palette.textSecondary, modifier = Modifier.size(19.dp))
                     }
                 }
+            }
+
+            if (isRunning) {
+                ShimmerLoadingBar(height = 3.dp)
             }
 
             tasks.forEach { task ->

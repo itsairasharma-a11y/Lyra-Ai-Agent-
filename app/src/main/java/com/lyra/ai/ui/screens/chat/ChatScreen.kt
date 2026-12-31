@@ -8,10 +8,32 @@ import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -38,16 +60,20 @@ import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MicOff
+import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -73,6 +99,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -93,11 +121,19 @@ import coil.compose.AsyncImage
 import com.lyra.ai.core.data.MediaStorageHelper
 import com.lyra.ai.core.data.db.ChatMessageEntity
 import com.lyra.ai.core.data.db.ChatSessionEntity
+import com.lyra.ai.core.llm.MediaIntent
 import com.lyra.ai.core.voice.LiveVoiceState
 import com.lyra.ai.core.voice.LyraLiveService
+import com.lyra.ai.ui.components.ColorfulRichText
+import com.lyra.ai.ui.components.LyraLoadChip
 import com.lyra.ai.ui.components.LyraTopBar
 import com.lyra.ai.ui.components.NeumorphicCard
+import com.lyra.ai.ui.components.PulsingStatusDot
+import com.lyra.ai.ui.components.QuickPromptChipSpec
+import com.lyra.ai.ui.components.QuickPromptChipsRow
 import com.lyra.ai.ui.components.RoundIconButton
+import com.lyra.ai.ui.components.ShimmerLoadingBar
+import com.lyra.ai.ui.components.TypingWaveDots
 import com.lyra.ai.ui.theme.LyraThemeTokens
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -223,57 +259,69 @@ fun ChatScreen(
             }
         )
 
-        // Status pill
+        // Status pill with pulsing dot and animated Agent chip
+        val agentBg by animateColorAsState(
+            targetValue = if (state.agentToolsEnabled) palette.accentStart.copy(alpha = if (palette.isDark) 0.28f else 0.16f)
+            else palette.cardSurface,
+            animationSpec = tween(220),
+            label = "agent_chip_bg"
+        )
+        val agentBorder by animateColorAsState(
+            targetValue = if (state.agentToolsEnabled) palette.accentEnd.copy(alpha = 0.8f)
+            else palette.outline.copy(alpha = 0.4f),
+            animationSpec = tween(220),
+            label = "agent_chip_border"
+        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 2.dp),
+                .padding(horizontal = 18.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(if (state.hasKey) palette.success else palette.yellowBadge)
+            PulsingStatusDot(
+                color = if (state.isStreaming) palette.accentPink
+                else if (state.hasKey) palette.success
+                else palette.yellowBadge,
+                active = state.isStreaming || state.hasKey || liveActive,
+                size = 7.dp
             )
             Text(
                 text = state.statusText,
-                style = MaterialTheme.typography.bodyMedium,
-                color = palette.textSecondary,
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    brush = Brush.horizontalGradient(
+                        if (state.isStreaming) listOf(palette.accentEnd, palette.accentPink, palette.accentPurple)
+                        else listOf(palette.cyanGlow, palette.textSecondary)
+                    )
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
             Box(
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
                     .clip(RoundedCornerShape(50))
-                    .background(
-                        if (state.agentToolsEnabled) palette.accentStart.copy(alpha = 0.22f)
-                        else palette.cardSurface
-                    )
-                    .border(
-                        1.dp,
-                        if (state.agentToolsEnabled) palette.accentEnd.copy(alpha = 0.65f)
-                        else palette.outline.copy(alpha = 0.4f),
-                        RoundedCornerShape(50)
-                    )
+                    .background(agentBg)
+                    .border(1.1.dp, agentBorder, RoundedCornerShape(50))
                     .clickable(onClick = viewModel::toggleAgentTools)
-                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                    .padding(horizontal = 11.dp, vertical = 5.dp)
                     .testTag("chat_agent_tools_chip"),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = if (state.agentToolsEnabled) "Agent ON" else "Chat Only",
+                    text = if (state.agentToolsEnabled) "✦ Agent ON" else "Chat Only",
                     style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.ExtraBold,
                     color = if (state.agentToolsEnabled) palette.accentEnd else palette.textSecondary
                 )
             }
             if (!state.hasKey) {
                 Text(
                     text = "Add key",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = palette.accentEnd,
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.ExtraBold),
+                    color = palette.accentPink,
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(8.dp))
@@ -306,6 +354,82 @@ fun ChatScreen(
             onRunShizukuCheck = viewModel::runShizukuCheck,
             onDiscoverTools = viewModel::runTermuxToolDiscovery
         )
+
+        // Polished animated load chips row for active AI, media, live voice, or build states
+        val showActiveLoadChips = state.isStreaming ||
+            state.activeMediaTask != MediaIntent.NONE ||
+            liveActive ||
+            (codingState.running && !codingState.paused)
+        AnimatedVisibility(
+            visible = showActiveLoadChips,
+            enter = fadeIn(tween(220)) + expandVertically(expandFrom = Alignment.Top),
+            exit = fadeOut(tween(180)) + shrinkVertically(shrinkTowards = Alignment.Top)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (state.activeMediaTask == MediaIntent.IMAGE) {
+                    LyraLoadChip(
+                        label = "Photo bana rahi hoon",
+                        icon = Icons.Outlined.Image,
+                        accentStart = palette.accentPurple,
+                        accentEnd = palette.accentPink,
+                        compact = true,
+                        testTag = "chat_load_chip_image"
+                    )
+                } else if (state.activeMediaTask == MediaIntent.VIDEO) {
+                    LyraLoadChip(
+                        label = "Video render ho raha hai",
+                        icon = Icons.Outlined.Movie,
+                        accentStart = palette.accentStart,
+                        accentEnd = palette.cyanGlow,
+                        compact = true,
+                        testTag = "chat_load_chip_video"
+                    )
+                } else if (state.isStreaming) {
+                    LyraLoadChip(
+                        label = state.streamStatusNote?.take(28)
+                            ?: if (state.streamingBuffer.isEmpty()) "Soch rahi hoon" else "Likh rahi hoon",
+                        icon = Icons.Rounded.AutoAwesome,
+                        accentStart = palette.accentStart,
+                        accentEnd = palette.accentEnd,
+                        animateIconSpin = true,
+                        compact = true,
+                        testTag = "chat_load_chip_streaming"
+                    )
+                }
+                if (liveActive) {
+                    LyraLoadChip(
+                        label = when (liveSnap.state) {
+                            LiveVoiceState.CONNECTING -> "Voice connect ho raha hai"
+                            LiveVoiceState.LISTENING -> "Sun rahi hoon"
+                            LiveVoiceState.THINKING -> "Voice soch rahi hai"
+                            LiveVoiceState.SPEAKING -> "LYRA bol rahi hai"
+                            else -> "Live Voice ON"
+                        },
+                        accentStart = palette.accentMint,
+                        accentEnd = palette.cyanGlow,
+                        compact = true,
+                        testTag = "chat_load_chip_live"
+                    )
+                }
+                if (codingState.running && !codingState.paused) {
+                    LyraLoadChip(
+                        label = "Build chal raha hai",
+                        icon = Icons.Outlined.Code,
+                        accentStart = palette.accentOrange,
+                        accentEnd = palette.yellowBadge,
+                        compact = true,
+                        testTag = "chat_load_chip_build"
+                    )
+                }
+            }
+        }
 
         // Active branch lineage indicator pill (tap to jump back to parent session)
         if (activeSession?.parentSessionId != null) {
@@ -345,14 +469,23 @@ fun ChatScreen(
             }
         }
 
-        // Error banner
-        if (state.errorBanner != null) {
+        // Error banner with smooth animated reveal
+        AnimatedVisibility(
+            visible = state.errorBanner != null,
+            enter = fadeIn(tween(200)) + slideInVertically { -it / 2 },
+            exit = fadeOut(tween(160)) + slideOutVertically { -it / 2 }
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 6.dp)
                     .clip(RoundedCornerShape(14.dp))
-                    .background(palette.error.copy(alpha = 0.16f))
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(palette.error.copy(alpha = 0.22f), palette.accentPink.copy(alpha = 0.14f))
+                        )
+                    )
+                    .border(1.dp, palette.error.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -374,7 +507,7 @@ fun ChatScreen(
                     ) {
                         Text(
                             text = "Retry",
-                            style = MaterialTheme.typography.labelLarge,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.ExtraBold),
                             color = palette.cyanGlow
                         )
                     }
@@ -385,40 +518,120 @@ fun ChatScreen(
             }
         }
 
-        // Message list or empty state
+        // Message list or colourful empty state
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
             if (state.messages.isEmpty() && !state.isStreaming) {
+                val emptyPulse = rememberInfiniteTransition(label = "empty_orb_pulse")
+                val orbScale by emptyPulse.animateFloat(
+                    initialValue = 0.96f,
+                    targetValue = 1.05f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(1800, easing = FastOutSlowInEasing),
+                        repeatMode = RepeatMode.Reverse
+                    ),
+                    label = "empty_orb_scale"
+                )
+                val quickPrompts = remember(palette) {
+                    listOf(
+                        QuickPromptChipSpec(
+                            label = "Photo banao",
+                            prompt = "Ek sunset mountain lake ki sundar photo banao",
+                            icon = Icons.Outlined.Image,
+                            accentStart = palette.accentPurple,
+                            accentEnd = palette.accentPink,
+                            testTag = "chat_quick_photo"
+                        ),
+                        QuickPromptChipSpec(
+                            label = "Video banao",
+                            prompt = "Ocean waves ka cinematic short video banao",
+                            icon = Icons.Outlined.Movie,
+                            accentStart = palette.accentStart,
+                            accentEnd = palette.cyanGlow,
+                            testTag = "chat_quick_video"
+                        ),
+                        QuickPromptChipSpec(
+                            label = "Website code",
+                            prompt = "Ek modern portfolio website ka clean HTML/CSS code likho",
+                            icon = Icons.Outlined.Code,
+                            accentStart = palette.accentMint,
+                            accentEnd = palette.accentEnd,
+                            testTag = "chat_quick_code"
+                        ),
+                        QuickPromptChipSpec(
+                            label = "Kuch naya batao",
+                            prompt = "Aaj mujhe 3 interesting tech facts colourful bullets me batao",
+                            icon = Icons.Rounded.AutoAwesome,
+                            accentStart = palette.accentOrange,
+                            accentEnd = palette.yellowBadge,
+                            testTag = "chat_quick_facts"
+                        )
+                    )
+                }
                 Column(
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .padding(horizontal = 32.dp),
+                        .padding(horizontal = 24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(72.dp)
+                            .size(82.dp)
+                            .scale(orbScale)
                             .clip(CircleShape)
-                            .background(palette.cardSurface)
-                            .border(1.dp, palette.cardHighlight.copy(alpha = 0.45f), CircleShape),
+                            .background(
+                                Brush.radialGradient(
+                                    listOf(
+                                        palette.accentStart.copy(alpha = 0.32f),
+                                        palette.accentPurple.copy(alpha = 0.18f),
+                                        palette.cardSurface
+                                    )
+                                )
+                            )
+                            .border(
+                                width = 1.6.dp,
+                                brush = Brush.linearGradient(
+                                    listOf(palette.accentEnd, palette.accentPurple, palette.accentPink)
+                                ),
+                                shape = CircleShape
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = Icons.Outlined.ChatBubbleOutline,
+                            imageVector = Icons.Rounded.AutoAwesome,
                             contentDescription = null,
-                            tint = palette.accentEnd,
-                            modifier = Modifier.size(32.dp)
+                            tint = palette.cyanGlow,
+                            modifier = Modifier.size(34.dp)
                         )
                     }
                     Spacer(modifier = Modifier.height(16.dp))
                     Text(
-                        text = "LYRA se seedha chat me kuch bhi poochho — 'photo banao' ya 'video banao' likho, AI khud handle karegi.",
-                        style = MaterialTheme.typography.bodyLarge,
+                        text = "Namaste! Kya banayein aaj?",
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            fontWeight = FontWeight.ExtraBold,
+                            brush = Brush.horizontalGradient(
+                                listOf(palette.accentEnd, palette.accentPurple, palette.accentPink)
+                            )
+                        ),
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "LYRA se seedha chat me kuch bhi poochho — 'photo banao', 'video banao', ya code likhwao.",
+                        style = MaterialTheme.typography.bodyMedium,
                         color = palette.textSecondary,
                         textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(20.dp))
+                    QuickPromptChipsRow(
+                        chips = quickPrompts,
+                        onSelectPrompt = { prompt ->
+                            viewModel.updateInput(prompt)
+                            viewModel.sendPrompt(context = context)
+                        }
                     )
                 }
             } else {
@@ -431,6 +644,11 @@ fun ChatScreen(
                     items(state.messages, key = { it.id }) { message ->
                         ChatBubble(
                             message = message,
+                            modifier = Modifier.animateItem(
+                                fadeInSpec = tween(220),
+                                placementSpec = spring(dampingRatio = 0.8f, stiffness = 420f),
+                                fadeOutSpec = tween(160)
+                            ),
                             onOpenImage = { previewImageUri = it },
                             onOpenVideo = { previewVideoUri = it },
                             onSaveMedia = { uri, name, mime ->
@@ -452,7 +670,8 @@ fun ChatScreen(
                                     sessionId = state.activeSessionId,
                                     role = "user",
                                     content = "[Live] ${brainState.liveUserPartial}"
-                                )
+                                ),
+                                modifier = Modifier.animateItem()
                             )
                         }
                     }
@@ -460,7 +679,8 @@ fun ChatScreen(
                         item(key = "live_model_partial") {
                             StreamingBubble(
                                 text = brainState.liveModelPartial,
-                                modelLabel = liveSnap.activeModelId.takeIf { it.isNotBlank() }?.let { "Live · $it" }
+                                modelLabel = liveSnap.activeModelId.takeIf { it.isNotBlank() }?.let { "Live · $it" },
+                                modifier = Modifier.animateItem()
                             )
                         }
                     }
@@ -469,7 +689,9 @@ fun ChatScreen(
                             StreamingBubble(
                                 text = state.streamingBuffer,
                                 statusNote = state.streamStatusNote,
-                                modelLabel = state.streamingModelLabel
+                                modelLabel = state.streamingModelLabel,
+                                mediaIntent = state.activeMediaTask,
+                                modifier = Modifier.animateItem()
                             )
                         }
                     }
@@ -504,14 +726,22 @@ fun ChatScreen(
         }
 
         // Action confirmation toast pill (e.g. saved to gallery)
-        if (state.actionToast != null) {
+        AnimatedVisibility(
+            visible = state.actionToast != null,
+            enter = fadeIn(tween(200)) + slideInVertically { it / 2 },
+            exit = fadeOut(tween(180)) + slideOutVertically { it / 2 }
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 4.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(palette.success.copy(alpha = 0.2f))
-                    .border(1.dp, palette.success.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(palette.success.copy(alpha = 0.24f), palette.accentMint.copy(alpha = 0.14f))
+                        )
+                    )
+                    .border(1.dp, palette.success.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -519,7 +749,7 @@ fun ChatScreen(
                     text = state.actionToast.orEmpty(),
                     style = MaterialTheme.typography.bodyMedium,
                     color = palette.textPrimary,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.SemiBold
                 )
             }
         }
@@ -582,7 +812,17 @@ fun ChatScreen(
             }
         }
 
-        // Composer input bar
+        // Composer input bar with colourful animated border and send/stop morph
+        val composerBorderColor by animateColorAsState(
+            targetValue = when (state.activeMediaTask) {
+                MediaIntent.IMAGE -> palette.accentPurple.copy(alpha = 0.85f)
+                MediaIntent.VIDEO -> palette.cyanGlow.copy(alpha = 0.85f)
+                MediaIntent.NONE -> if (state.isStreaming) palette.accentPink.copy(alpha = 0.72f)
+                else palette.accentEnd.copy(alpha = if (palette.isDark) 0.45f else 0.55f)
+            },
+            animationSpec = tween(260),
+            label = "composer_border_color"
+        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -591,13 +831,11 @@ fun ChatScreen(
                 .clip(RoundedCornerShape(26.dp))
                 .background(palette.cardSurface)
                 .border(
-                    1.dp,
-                    when (state.activeMediaTask) {
-                        com.lyra.ai.core.llm.MediaIntent.IMAGE -> palette.accentPurple.copy(alpha = 0.65f)
-                        com.lyra.ai.core.llm.MediaIntent.VIDEO -> palette.cyanGlow.copy(alpha = 0.65f)
-                        com.lyra.ai.core.llm.MediaIntent.NONE -> palette.cardHighlight.copy(alpha = if (palette.isDark) 0.35f else 0.9f)
-                    },
-                    RoundedCornerShape(26.dp)
+                    width = if (state.isStreaming || state.activeMediaTask != MediaIntent.NONE) 1.4.dp else 1.1.dp,
+                    brush = Brush.horizontalGradient(
+                        listOf(composerBorderColor, palette.accentPurple.copy(alpha = 0.6f), palette.accentStart.copy(alpha = 0.55f))
+                    ),
+                    shape = RoundedCornerShape(26.dp)
                 )
                 .padding(horizontal = 4.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -613,7 +851,7 @@ fun ChatScreen(
                 Icon(
                     imageVector = Icons.Outlined.PhotoLibrary,
                     contentDescription = "Pick photo or video",
-                    tint = palette.textSecondary,
+                    tint = palette.accentPink,
                     modifier = Modifier.size(21.dp)
                 )
             }
@@ -629,7 +867,7 @@ fun ChatScreen(
                 Icon(
                     imageVector = Icons.Outlined.AttachFile,
                     contentDescription = "Attach file",
-                    tint = palette.textSecondary,
+                    tint = palette.accentMint,
                     modifier = Modifier.size(21.dp)
                 )
             }
@@ -642,7 +880,7 @@ fun ChatScreen(
                 if (state.input.isEmpty()) {
                     Text(
                         text = "Chat, photo ya video likho...",
-                        color = palette.textSecondary,
+                        color = palette.textSecondary.copy(alpha = 0.85f),
                         style = MaterialTheme.typography.bodyLarge,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -697,8 +935,8 @@ fun ChatScreen(
                     .clip(CircleShape)
                     .background(
                         when {
-                            state.isStreaming -> Brush.horizontalGradient(listOf(palette.error, palette.error))
-                            canSend -> Brush.horizontalGradient(listOf(palette.accentStart, palette.accentPurple, palette.accentEnd))
+                            state.isStreaming -> Brush.horizontalGradient(listOf(palette.error, palette.accentPink))
+                            canSend -> Brush.horizontalGradient(listOf(palette.accentStart, palette.accentPurple, palette.accentPink))
                             else -> Brush.horizontalGradient(listOf(palette.iconTile, palette.iconTile))
                         }
                     )
@@ -709,12 +947,21 @@ fun ChatScreen(
                     .testTag("chat_send_button"),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = if (state.isStreaming) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.Send,
-                    contentDescription = if (state.isStreaming) "Stop generating" else "Send message",
-                    tint = if (canSend) Color.White else palette.textSecondary.copy(alpha = 0.5f),
-                    modifier = Modifier.size(20.dp)
-                )
+                AnimatedContent(
+                    targetState = state.isStreaming,
+                    transitionSpec = {
+                        (scaleIn(initialScale = 0.7f, animationSpec = spring(dampingRatio = 0.65f)) + fadeIn(tween(140))) togetherWith
+                            (scaleOut(targetScale = 0.7f, animationSpec = tween(120)) + fadeOut(tween(120)))
+                    },
+                    label = "send_stop_morph"
+                ) { streaming ->
+                    Icon(
+                        imageVector = if (streaming) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.Send,
+                        contentDescription = if (streaming) "Stop generating" else "Send message",
+                        tint = if (canSend) Color.White else palette.textSecondary.copy(alpha = 0.5f),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
         }
     }
@@ -900,18 +1147,45 @@ fun ChatScreen(
 }
 
 @Composable
-private fun ModelBadgePill(modelLabel: String, modifier: Modifier = Modifier) {
+private fun ModelBadgePill(
+    modelLabel: String,
+    modifier: Modifier = Modifier,
+    animateSparkle: Boolean = false
+) {
     val palette = LyraThemeTokens.palette
+    val spin = if (animateSparkle) {
+        val transition = rememberInfiniteTransition(label = "badge_sparkle")
+        val deg by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(2400, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "badge_spin"
+        )
+        deg
+    } else 0f
+
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(50))
-            .background(palette.accentStart.copy(alpha = if (palette.isDark) 0.20f else 0.14f))
+            .background(
+                Brush.horizontalGradient(
+                    listOf(
+                        palette.accentStart.copy(alpha = if (palette.isDark) 0.28f else 0.14f),
+                        palette.accentPurple.copy(alpha = if (palette.isDark) 0.24f else 0.12f)
+                    )
+                )
+            )
             .border(
-                width = 0.8.dp,
-                color = palette.accentEnd.copy(alpha = 0.45f),
+                width = 0.9.dp,
+                brush = Brush.horizontalGradient(
+                    listOf(palette.accentEnd.copy(alpha = 0.65f), palette.accentPink.copy(alpha = 0.5f))
+                ),
                 shape = RoundedCornerShape(50)
             )
-            .padding(horizontal = 8.dp, vertical = 3.dp)
+            .padding(horizontal = 9.dp, vertical = 3.5.dp)
             .testTag("chat_model_badge"),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -920,13 +1194,19 @@ private fun ModelBadgePill(modelLabel: String, modifier: Modifier = Modifier) {
             imageVector = Icons.Outlined.AutoAwesome,
             contentDescription = null,
             tint = palette.accentEnd,
-            modifier = Modifier.size(11.dp)
+            modifier = Modifier
+                .size(11.dp)
+                .then(if (animateSparkle) Modifier.rotate(spin) else Modifier)
         )
         Text(
             text = modelLabel,
             fontSize = 10.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = palette.accentEnd,
+            fontWeight = FontWeight.Bold,
+            style = MaterialTheme.typography.labelSmall.copy(
+                brush = Brush.horizontalGradient(
+                    listOf(palette.cyanGlow, palette.accentPink)
+                )
+            ),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
@@ -936,6 +1216,7 @@ private fun ModelBadgePill(modelLabel: String, modifier: Modifier = Modifier) {
 @Composable
 private fun ChatBubble(
     message: ChatMessageEntity,
+    modifier: Modifier = Modifier,
     onOpenImage: (String) -> Unit = {},
     onOpenVideo: (String) -> Unit = {},
     onSaveMedia: (uri: String, name: String, mime: String) -> Unit = { _, _, _ -> },
@@ -948,44 +1229,55 @@ private fun ChatBubble(
     val uriStr = message.attachmentUri
     val isImage = uriStr != null && mime.startsWith("image/")
     val isVideo = uriStr != null && mime.startsWith("video/")
+    val bubbleShape = RoundedCornerShape(
+        topStart = 20.dp,
+        topEnd = 20.dp,
+        bottomStart = if (isUser) 20.dp else 6.dp,
+        bottomEnd = if (isUser) 6.dp else 20.dp
+    )
 
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
     ) {
         Column(
             modifier = Modifier
                 .widthIn(max = 316.dp)
-                .clip(
-                    RoundedCornerShape(
-                        topStart = 20.dp,
-                        topEnd = 20.dp,
-                        bottomStart = if (isUser) 20.dp else 6.dp,
-                        bottomEnd = if (isUser) 6.dp else 20.dp
-                    )
-                )
+                .clip(bubbleShape)
                 .background(
                     when {
-                        message.isError -> Brush.horizontalGradient(
-                            listOf(palette.error.copy(alpha = 0.22f), palette.error.copy(alpha = 0.22f))
+                        message.isError -> Brush.linearGradient(
+                            listOf(palette.error.copy(alpha = 0.24f), palette.accentPink.copy(alpha = 0.16f))
                         )
-                        isUser -> Brush.horizontalGradient(listOf(palette.accentStart, palette.accentEnd))
-                        else -> Brush.horizontalGradient(listOf(palette.bubbleAssistant, palette.bubbleAssistant))
+                        isUser -> Brush.linearGradient(
+                            listOf(palette.accentStart, palette.accentPurple, palette.accentPink)
+                        )
+                        else -> Brush.linearGradient(
+                            listOf(
+                                palette.bubbleAssistant,
+                                palette.accentPurple.copy(alpha = if (palette.isDark) 0.16f else 0.08f)
+                            )
+                        )
                     }
                 )
                 .border(
                     width = 1.dp,
-                    color = when {
-                        message.isError -> palette.error.copy(alpha = 0.5f)
-                        isUser -> Color.White.copy(alpha = 0.2f)
-                        else -> palette.cardHighlight.copy(alpha = if (palette.isDark) 0.28f else 0.7f)
+                    brush = when {
+                        message.isError -> Brush.horizontalGradient(
+                            listOf(palette.error.copy(alpha = 0.7f), palette.accentPink.copy(alpha = 0.5f))
+                        )
+                        isUser -> Brush.horizontalGradient(
+                            listOf(Color.White.copy(alpha = 0.35f), Color.White.copy(alpha = 0.15f))
+                        )
+                        else -> Brush.linearGradient(
+                            listOf(
+                                palette.accentEnd.copy(alpha = if (palette.isDark) 0.45f else 0.5f),
+                                palette.accentPurple.copy(alpha = if (palette.isDark) 0.35f else 0.38f),
+                                palette.accentPink.copy(alpha = if (palette.isDark) 0.28f else 0.32f)
+                            )
+                        )
                     },
-                    shape = RoundedCornerShape(
-                        topStart = 20.dp,
-                        topEnd = 20.dp,
-                        bottomStart = if (isUser) 20.dp else 6.dp,
-                        bottomEnd = if (isUser) 6.dp else 20.dp
-                    )
+                    shape = bubbleShape
                 )
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
@@ -1069,9 +1361,9 @@ private fun ChatBubble(
                 if ((isImage && !isUser) || isVideo) {
                     Spacer(modifier = Modifier.height(6.dp))
                 }
-                Text(
+                ColorfulRichText(
                     text = message.content,
-                    color = if (isUser) Color.White else palette.textPrimary,
+                    isUser = isUser,
                     style = MaterialTheme.typography.bodyLarge
                 )
             }
@@ -1235,36 +1527,97 @@ private fun MediaActionRow(
 private fun StreamingBubble(
     text: String,
     statusNote: String? = null,
-    modelLabel: String? = null
+    modelLabel: String? = null,
+    mediaIntent: MediaIntent = MediaIntent.NONE,
+    modifier: Modifier = Modifier
 ) {
     val palette = LyraThemeTokens.palette
+    val borderTransition = rememberInfiniteTransition(label = "streaming_bubble_border")
+    val glowAlpha by borderTransition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 0.95f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1100, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "stream_border_alpha"
+    )
+    val shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomEnd = 20.dp, bottomStart = 6.dp)
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.Start
     ) {
         Column(
             modifier = Modifier
                 .widthIn(max = 316.dp)
-                .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomEnd = 20.dp, bottomStart = 6.dp))
-                .background(palette.bubbleAssistant)
-                .border(
-                    1.dp,
-                    palette.accentStart.copy(alpha = 0.4f),
-                    RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomEnd = 20.dp, bottomStart = 6.dp)
+                .clip(shape)
+                .background(
+                    Brush.linearGradient(
+                        listOf(
+                            palette.bubbleAssistant,
+                            palette.accentStart.copy(alpha = if (palette.isDark) 0.16f else 0.08f)
+                        )
+                    )
                 )
-                .padding(horizontal = 14.dp, vertical = 10.dp)
+                .border(
+                    width = 1.25.dp,
+                    brush = Brush.linearGradient(
+                        listOf(
+                            palette.accentEnd.copy(alpha = glowAlpha),
+                            palette.accentPurple.copy(alpha = glowAlpha),
+                            palette.accentPink.copy(alpha = glowAlpha * 0.85f)
+                        )
+                    ),
+                    shape = shape
+                )
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
             if (!modelLabel.isNullOrBlank()) {
                 ModelBadgePill(
                     modelLabel = modelLabel,
-                    modifier = Modifier.padding(bottom = 6.dp)
+                    animateSparkle = true
                 )
             }
-            Text(
-                text = text.ifEmpty { statusNote ?: "Soch rahi hoon..." },
-                color = if (text.isEmpty() && statusNote != null) palette.cyanGlow else palette.textPrimary,
-                style = MaterialTheme.typography.bodyLarge
-            )
+            if (text.isEmpty()) {
+                val loadLabel = when {
+                    !statusNote.isNullOrBlank() -> statusNote
+                    mediaIntent == MediaIntent.IMAGE -> "Photo bana rahi hoon"
+                    mediaIntent == MediaIntent.VIDEO -> "Video render ho raha hai"
+                    else -> "Soch rahi hoon"
+                }
+                LyraLoadChip(
+                    label = loadLabel,
+                    icon = when (mediaIntent) {
+                        MediaIntent.IMAGE -> Icons.Outlined.Image
+                        MediaIntent.VIDEO -> Icons.Outlined.Movie
+                        MediaIntent.NONE -> Icons.Rounded.AutoAwesome
+                    },
+                    accentStart = when (mediaIntent) {
+                        MediaIntent.IMAGE -> palette.accentPurple
+                        MediaIntent.VIDEO -> palette.accentStart
+                        MediaIntent.NONE -> palette.accentStart
+                    },
+                    accentEnd = when (mediaIntent) {
+                        MediaIntent.IMAGE -> palette.accentPink
+                        MediaIntent.VIDEO -> palette.cyanGlow
+                        MediaIntent.NONE -> palette.accentEnd
+                    },
+                    animateIconSpin = mediaIntent == MediaIntent.NONE,
+                    showWaveDots = true,
+                    compact = true,
+                    testTag = "chat_streaming_load_chip"
+                )
+                ShimmerLoadingBar(height = 3.dp)
+            } else {
+                ColorfulRichText(
+                    text = text,
+                    isUser = false,
+                    style = MaterialTheme.typography.bodyLarge,
+                    showStreamingCursor = true
+                )
+                TypingWaveDots(dotSize = 4.dp)
+            }
         }
     }
 }

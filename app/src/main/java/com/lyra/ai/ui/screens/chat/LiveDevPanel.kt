@@ -1,6 +1,12 @@
 package com.lyra.ai.ui.screens.chat
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -38,6 +44,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,6 +58,9 @@ import androidx.compose.ui.unit.sp
 import com.lyra.ai.core.coding.CodingUiState
 import com.lyra.ai.core.coding.DevJobRecord
 import com.lyra.ai.core.coding.DevMode
+import com.lyra.ai.ui.components.LyraLoadChip
+import com.lyra.ai.ui.components.PulsingStatusDot
+import com.lyra.ai.ui.components.ShimmerLoadingBar
 import com.lyra.ai.ui.theme.LyraThemeTokens
 
 @Composable
@@ -72,18 +82,31 @@ fun DevModeStrip(
     ) {
         DevMode.entries.forEach { mode ->
             val selected = mode == selectedMode
+            val modeAccent = when (mode) {
+                DevMode.BUILD -> palette.accentEnd
+                DevMode.PLAN -> palette.accentPurple
+                DevMode.AUTO -> palette.accentMint
+            }
+            val bgColor by animateColorAsState(
+                targetValue = if (selected) modeAccent.copy(alpha = if (palette.isDark) 0.28f else 0.16f)
+                else palette.cardSurface.copy(alpha = 0.72f),
+                animationSpec = tween(220),
+                label = "dev_mode_bg_${mode.name}"
+            )
+            val borderColor by animateColorAsState(
+                targetValue = if (selected) modeAccent.copy(alpha = 0.85f)
+                else palette.outline.copy(alpha = 0.35f),
+                animationSpec = tween(220),
+                label = "dev_mode_border_${mode.name}"
+            )
             Box(
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
                     .clip(RoundedCornerShape(50))
-                    .background(
-                        if (selected) palette.accentStart.copy(alpha = 0.24f)
-                        else palette.cardSurface.copy(alpha = 0.7f)
-                    )
+                    .background(bgColor)
                     .border(
-                        width = 1.dp,
-                        color = if (selected) palette.accentEnd.copy(alpha = 0.7f)
-                        else palette.outline.copy(alpha = 0.35f),
+                        width = if (selected) 1.25.dp else 1.dp,
+                        color = borderColor,
                         shape = RoundedCornerShape(50)
                     )
                     .clickable { onSelectMode(mode) }
@@ -94,8 +117,8 @@ fun DevModeStrip(
                 Text(
                     text = mode.label,
                     style = MaterialTheme.typography.labelSmall,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    color = if (selected) palette.accentEnd else palette.textSecondary
+                    fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
+                    color = if (selected) modeAccent else palette.textSecondary
                 )
             }
         }
@@ -262,6 +285,25 @@ fun LiveDevPanel(
                     .fillMaxWidth()
                     .height(4.dp)
                     .clip(RoundedCornerShape(4.dp))
+            )
+        } else if (codingState.running && !codingState.paused) {
+            Spacer(modifier = Modifier.height(6.dp))
+            ShimmerLoadingBar(height = 3.5.dp)
+        }
+
+        AnimatedVisibility(
+            visible = codingState.running && !codingState.paused,
+            enter = fadeIn(tween(200)) + expandVertically(),
+            exit = fadeOut(tween(180)) + shrinkVertically()
+        ) {
+            LyraLoadChip(
+                label = codingState.statusLine.ifBlank { "Task chal raha hai" }.take(34),
+                icon = Icons.Outlined.Build,
+                accentStart = palette.accentStart,
+                accentEnd = palette.accentMint,
+                compact = true,
+                modifier = Modifier.padding(top = 6.dp),
+                testTag = "dev_panel_load_chip"
             )
         }
 
@@ -439,10 +481,9 @@ private fun PanelActionChip(
 
 @Composable
 private fun StatusDot(active: Boolean, activeColor: Color, inactiveColor: Color) {
-    Box(
-        modifier = Modifier
-            .size(7.dp)
-            .clip(CircleShape)
-            .background(if (active) activeColor else inactiveColor)
+    PulsingStatusDot(
+        color = if (active) activeColor else inactiveColor,
+        active = active,
+        size = 6.5.dp
     )
 }
