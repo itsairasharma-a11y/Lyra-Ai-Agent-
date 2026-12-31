@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -152,4 +153,71 @@ interface LyraDao {
 
     @Query("DELETE FROM touch_guard_logs")
     suspend fun clearTouchGuardLogs()
+
+    // Universal Custom Provider Studio queries
+    @Query("SELECT * FROM custom_providers ORDER BY updatedAtMs DESC")
+    fun observeCustomProviders(): Flow<List<CustomProviderEntity>>
+
+    @Query("SELECT * FROM custom_providers ORDER BY updatedAtMs DESC")
+    suspend fun getAllCustomProviders(): List<CustomProviderEntity>
+
+    @Query("SELECT * FROM custom_providers WHERE id = :id LIMIT 1")
+    suspend fun getCustomProviderById(id: String): CustomProviderEntity?
+
+    @Upsert
+    suspend fun upsertCustomProvider(entity: CustomProviderEntity)
+
+    @Query("DELETE FROM custom_providers WHERE id = :id")
+    suspend fun deleteCustomProvider(id: String)
+
+    @Query("SELECT * FROM custom_models ORDER BY displayName ASC")
+    fun observeAllCustomModels(): Flow<List<CustomModelEntity>>
+
+    @Query("SELECT * FROM custom_models WHERE providerId = :providerId ORDER BY displayName ASC")
+    suspend fun getCustomModelsForProvider(providerId: String): List<CustomModelEntity>
+
+    @Query("SELECT * FROM custom_models WHERE providerId = :providerId AND modelId = :modelId LIMIT 1")
+    suspend fun getCustomModel(providerId: String, modelId: String): CustomModelEntity?
+
+    @Upsert
+    suspend fun upsertCustomModel(model: CustomModelEntity)
+
+    @Upsert
+    suspend fun upsertCustomModels(models: List<CustomModelEntity>)
+
+    @Query("DELETE FROM custom_models WHERE id = :id")
+    suspend fun deleteCustomModel(id: String)
+
+    @Query("DELETE FROM custom_models WHERE providerId = :providerId")
+    suspend fun deleteCustomModelsForProvider(providerId: String)
+
+    @Query("SELECT * FROM provider_console_logs ORDER BY timestampMs DESC, id DESC LIMIT 400")
+    fun observeProviderConsoleLogs(): Flow<List<ProviderConsoleLogEntity>>
+
+    @Query("SELECT * FROM provider_console_logs ORDER BY timestampMs DESC, id DESC LIMIT 400")
+    suspend fun getAllProviderConsoleLogs(): List<ProviderConsoleLogEntity>
+
+    @Insert
+    suspend fun insertProviderConsoleLog(log: ProviderConsoleLogEntity): Long
+
+    @Query("DELETE FROM provider_console_logs")
+    suspend fun clearProviderConsoleLogs()
+
+    @Query("SELECT * FROM provider_usage_records ORDER BY timestampMs DESC, id DESC LIMIT 2000")
+    fun observeProviderUsageRecords(): Flow<List<ProviderUsageRecordEntity>>
+
+    @Insert
+    suspend fun insertProviderUsageRecord(record: ProviderUsageRecordEntity): Long
+
+    @Query("DELETE FROM provider_usage_records")
+    suspend fun clearProviderUsageRecords()
+
+    @Query("SELECT * FROM playground_history ORDER BY timestampMs DESC, id DESC LIMIT 200")
+    fun observePlaygroundHistory(): Flow<List<PlaygroundHistoryEntity>>
+
+    @Insert
+    suspend fun insertPlaygroundHistory(item: PlaygroundHistoryEntity): Long
+
+    @Query("DELETE FROM playground_history")
+    suspend fun clearPlaygroundHistory()
 }

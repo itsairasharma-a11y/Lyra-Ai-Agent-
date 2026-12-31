@@ -63,6 +63,7 @@ fun SettingsScreen(
     onOpenPersonal: () -> Unit,
     onOpenAssistant: () -> Unit,
     onOpenVoiceEngine: () -> Unit,
+    onOpenProviderStudio: () -> Unit,
     onOpenExternalAi: () -> Unit,
     onOpenLiveVoice: () -> Unit,
     onOpenTyping: () -> Unit,
@@ -155,6 +156,15 @@ fun SettingsScreen(
                     icon = Icons.Outlined.RecordVoiceOver,
                     testTag = "settings_voice_engine_row",
                     onClick = onOpenVoiceEngine
+                )
+            }
+            item {
+                SettingsRowCard(
+                    title = "Custom Provider Studio",
+                    subtitle = "Unlimited third-party AI APIs, adapters, models & playground",
+                    icon = Icons.Outlined.Code,
+                    testTag = "settings_provider_studio_row",
+                    onClick = onOpenProviderStudio
                 )
             }
             item {

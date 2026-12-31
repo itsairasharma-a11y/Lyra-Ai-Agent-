@@ -96,7 +96,7 @@ class AgenticRunner(
             try {
                 val prefs = prefsRepo.getSnapshot()
                 val activeProvider = prefs.activeProvider
-                val activeKey = apiKeyStore.getProviderKey(activeProvider.name).orEmpty()
+                val activeKey = llmRouter.resolveExecutionKey(prefs, apiKeyStore)
                 val geminiKey = apiKeyStore.getGeminiKey().orEmpty()
                 if (activeKey.isBlank() && geminiKey.isBlank()) {
                     finish("API key missing hai. Voice engine me key save karo.", logs, ok = false)

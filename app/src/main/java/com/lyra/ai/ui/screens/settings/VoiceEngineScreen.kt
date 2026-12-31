@@ -119,7 +119,8 @@ import kotlin.math.roundToInt
 fun VoiceEngineScreen(
     viewModel: SettingsViewModel,
     onBack: () -> Unit,
-    onOpenAgenticMode: () -> Unit = {}
+    onOpenAgenticMode: () -> Unit = {},
+    onOpenProviderStudio: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -424,6 +425,29 @@ fun VoiceEngineScreen(
                                 Text("Multi-app · Tap to open", style = MaterialTheme.typography.bodyMedium, color = palette.accentEnd)
                             }
                         }
+                    }
+                }
+            }
+
+            item {
+                NeumorphicCard(
+                    cornerRadius = 18.dp,
+                    contentPadding = 14.dp,
+                    onClick = onOpenProviderStudio,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("voice_engine_provider_studio_card")
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Custom AI Provider Studio", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                            Text("Connect unlimited custom APIs without touching Gemini keys", style = MaterialTheme.typography.bodySmall, color = palette.accentEnd)
+                        }
+                        Text("Open →", color = palette.cyanGlow, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                     }
                 }
             }

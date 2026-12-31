@@ -103,6 +103,8 @@ import com.lyra.ai.ui.screens.settings.UpdatesSettingsScreen
 import com.lyra.ai.ui.screens.settings.VoiceEngineScreen
 import com.lyra.ai.ui.screens.skills.SkillCenterScreen
 import com.lyra.ai.ui.screens.skills.SkillCenterViewModel
+import com.lyra.ai.ui.screens.studio.ProviderStudioScreen
+import com.lyra.ai.ui.screens.studio.StudioViewModel
 import com.lyra.ai.ui.screens.terminal.TerminalScreen
 import com.lyra.ai.ui.screens.terminal.TerminalViewModel
 import com.lyra.ai.ui.screens.touchguard.TouchGuardScreen
@@ -217,6 +219,8 @@ fun LyraAppRoot(
                         TerminalViewModel(container.termuxBridge, container.database.lyraDao(), container.safetyGate) as T
                     modelClass.isAssignableFrom(SkillCenterViewModel::class.java) ->
                         SkillCenterViewModel(container.skillEngineCoordinator) as T
+                    modelClass.isAssignableFrom(StudioViewModel::class.java) ->
+                        StudioViewModel(container.customProviderRepository, container.universalCustomApiEngine) as T
                     else -> error("Unknown ViewModel class: ${modelClass.name}")
                 }
             }
@@ -230,6 +234,7 @@ fun LyraAppRoot(
     val settingsVm: SettingsViewModel = viewModel(factory = factory)
     val terminalVm: TerminalViewModel = viewModel(factory = factory)
     val skillCenterVm: SkillCenterViewModel = viewModel(factory = factory)
+    val studioVm: StudioViewModel = viewModel(factory = factory)
     val chatUiState by chatVm.uiState.collectAsStateWithLifecycle()
 
     LyraTheme(
@@ -335,6 +340,7 @@ fun LyraAppRoot(
                                     LyraRoute.TYPING_SETTINGS,
                                     LyraRoute.AGENTIC_MODE,
                                     LyraRoute.CODING,
+                                    LyraRoute.PROVIDER_STUDIO,
                                     LyraRoute.SETTINGS,
                                     LyraRoute.SETTINGS_PERSONAL,
                                     LyraRoute.SETTINGS_ASSISTANT,
@@ -650,6 +656,9 @@ fun LyraAppRoot(
                                             onOpenVoiceEngine = {
                                                 navController.navigate(LyraRoute.VOICE_ENGINE.route) { launchSingleTop = true }
                                             },
+                                            onOpenProviderStudio = {
+                                                navController.navigate(LyraRoute.PROVIDER_STUDIO.route) { launchSingleTop = true }
+                                            },
                                             onOpenExternalAi = {
                                                 navController.navigate(LyraRoute.SETTINGS_EXTERNAL_AI.route) { launchSingleTop = true }
                                             },
@@ -820,6 +829,9 @@ fun LyraAppRoot(
                                             onBack = { navController.popBackStack() },
                                             onOpenAgenticMode = {
                                                 navController.navigate(LyraRoute.AGENTIC_MODE.route) { launchSingleTop = true }
+                                            },
+                                            onOpenProviderStudio = {
+                                                navController.navigate(LyraRoute.PROVIDER_STUDIO.route) { launchSingleTop = true }
                                             }
                                         )
                                     }
@@ -882,6 +894,15 @@ fun LyraAppRoot(
                                     Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
                                         SkillCenterScreen(
                                             viewModel = skillCenterVm,
+                                            onBack = { navController.popBackStack() }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.PROVIDER_STUDIO.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        ProviderStudioScreen(
+                                            viewModel = studioVm,
                                             onBack = { navController.popBackStack() }
                                         )
                                     }

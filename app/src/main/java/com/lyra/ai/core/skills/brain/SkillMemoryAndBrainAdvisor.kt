@@ -143,7 +143,11 @@ class SkillBrainAdvisor(
         val memoryCtx = memoryManager.getSkillMemoryContext(userGoal)
 
         val prefs = prefsRepo?.getSnapshot()
-        val apiKey = if (prefs != null) apiKeyStore?.getProviderKey(prefs.activeProvider.name).orEmpty() else ""
+        val apiKey = if (prefs != null && llmRouter != null && apiKeyStore != null) {
+            llmRouter.resolveExecutionKey(prefs, apiKeyStore)
+        } else if (prefs != null) {
+            apiKeyStore?.getProviderKey(prefs.activeProvider.name).orEmpty()
+        } else ""
 
         var requiredCaps = inferCapabilitiesHeuristic(userGoal)
         var missingQuery = userGoal
@@ -230,7 +234,11 @@ class SkillBrainAdvisor(
         val memoryCtx = memoryManager.getSkillMemoryContext(failedRecord.skillId)
         val installed = registry.getById(failedRecord.skillId)
         val prefs = prefsRepo?.getSnapshot()
-        val apiKey = if (prefs != null) apiKeyStore?.getProviderKey(prefs.activeProvider.name).orEmpty() else ""
+        val apiKey = if (prefs != null && llmRouter != null && apiKeyStore != null) {
+            llmRouter.resolveExecutionKey(prefs, apiKeyStore)
+        } else if (prefs != null) {
+            apiKeyStore?.getProviderKey(prefs.activeProvider.name).orEmpty()
+        } else ""
 
         if (llmRouter != null && prefs != null && apiKey.isNotBlank()) {
             val prompt = """

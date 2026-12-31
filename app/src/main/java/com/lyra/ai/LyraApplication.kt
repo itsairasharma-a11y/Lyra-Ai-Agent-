@@ -6,6 +6,11 @@ import com.lyra.ai.core.agentic.AgenticRunner
 import com.lyra.ai.core.brain.LyraUnifiedBrain
 import com.lyra.ai.core.coding.CodingAssistant
 import com.lyra.ai.core.coding.DevJobManager
+import com.lyra.ai.core.customproviders.engine.UniversalCustomApiEngine
+import com.lyra.ai.core.customproviders.integration.CommonModelInvoker
+import com.lyra.ai.core.customproviders.security.CustomProviderSecretVault
+import com.lyra.ai.core.customproviders.storage.CustomProviderRepository
+import com.lyra.ai.core.customproviders.storage.StudioPreferencesStore
 import com.lyra.ai.core.data.ChatRepository
 import java.io.File
 import com.lyra.ai.core.data.JournalStore
@@ -93,6 +98,23 @@ class AppContainer(application: Application) {
     val chatRepo = ChatRepository(database.lyraDao(), memoryStore, routineStore, journalStore)
     val llmRouter = LlmRouter(GeminiClient())
     val llmProvider: LlmProvider = llmRouter.geminiClient
+
+    // Universal Custom AI Provider Studio (isolated vault, repository, HTTP engine & common invoker)
+    val customProviderVault = CustomProviderSecretVault(application)
+    val studioPrefsStore = StudioPreferencesStore(application)
+    val customProviderRepository = CustomProviderRepository(
+        dao = database.lyraDao(),
+        vault = customProviderVault,
+        prefsStore = studioPrefsStore
+    )
+    val universalCustomApiEngine = UniversalCustomApiEngine(customProviderRepository)
+    val commonModelInvoker = CommonModelInvoker(
+        repository = customProviderRepository,
+        engine = universalCustomApiEngine,
+        geminiClient = llmRouter.geminiClient,
+        apiKeyStore = apiKeyStore,
+        prefsRepo = prefsRepo
+    )
 
     // Phase 1B bridges
     val termuxBridge = TermuxBridge(application, database.lyraDao())
@@ -246,10 +268,12 @@ class AppContainer(application: Application) {
             agenticRunner.stop()
             codingAssistant.stop()
             skillEngineCoordinator.executionController.emergencyStopAll()
+            universalCustomApiEngine.emergencyStopAll()
         }
     )
 
     init {
+        llmRouter.customStudioInvoker = commonModelInvoker
         skillEngineCoordinator.registerGeminiTools()
     }
 

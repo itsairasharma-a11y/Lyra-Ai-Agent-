@@ -25,7 +25,7 @@ class TaskPlanner(
 ) {
     suspend fun plan(userRequest: String): List<PlannedSubTask> {
         val prefs = prefsRepo.getSnapshot()
-        val apiKey = apiKeyStore.getProviderKey(prefs.activeProvider.name).orEmpty()
+        val apiKey = llmRouter.resolveExecutionKey(prefs, apiKeyStore)
         if (apiKey.isBlank()) {
             return listOf(
                 PlannedSubTask(

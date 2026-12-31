@@ -301,10 +301,13 @@ class CodingAssistant(
             try {
                 val prefs = prefsRepo.getSnapshot()
                 val activeProvider = prefs.activeProvider
+                val studioResolvedKey = llmRouter?.resolveExecutionKey(prefs, apiKeyStore).orEmpty()
                 val activeKey = apiKeyStore.getProviderKey(activeProvider.name).orEmpty()
                 val geminiKey = apiKeyStore.getGeminiKey().orEmpty()
-                val resolvedKey = activeKey.ifBlank {
-                    if (activeProvider == LlmProviderType.GEMINI) geminiKey else ""
+                val resolvedKey = studioResolvedKey.ifBlank {
+                    activeKey.ifBlank {
+                        if (activeProvider == LlmProviderType.GEMINI) geminiKey else ""
+                    }
                 }
                 if (resolvedKey.isBlank()) {
                     failTask("${activeProvider.label} API key missing hai. Settings → AI Providers / Voice Engine me key save karo.", stepRecords)

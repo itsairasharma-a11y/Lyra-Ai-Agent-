@@ -131,7 +131,11 @@ class SkillRuntimeManager(
         }
 
         val prefs = prefsRepo?.getSnapshot()
-        val key = if (prefs != null) apiKeyStore?.getProviderKey(prefs.activeProvider.name).orEmpty() else ""
+        val key = if (prefs != null && llmRouter != null) {
+            llmRouter.resolveExecutionKey(prefs, apiKeyStore ?: return SkillExecutionResult(false, "", error = "ApiKeyStore unavailable"))
+        } else if (prefs != null) {
+            apiKeyStore?.getProviderKey(prefs.activeProvider.name).orEmpty()
+        } else ""
         if (llmRouter == null || prefs == null || key.isBlank()) {
             return SkillExecutionResult(
                 ok = false,

@@ -118,6 +118,19 @@ class ChatViewModel(
         else chatRepo.observeMessages(sessionId)
     }
 
+    private val studioRouteFlow = llmRouter.customStudioInvoker?.let { inv ->
+        combine(
+            inv.repository.studioPrefsFlow,
+            inv.repository.providersFlow
+        ) { sp, providers ->
+            if (sp.routeLyraToStudioProvider && sp.activeLyraProviderId.isNotBlank()) {
+                val pName = providers.firstOrNull { it.id == sp.activeLyraProviderId }?.name ?: "Custom Provider"
+                val mId = sp.activeLyraModelId.ifBlank { sp.defaultModelId }.ifBlank { "auto" }
+                "$pName · $mId"
+            } else null
+        }
+    } ?: flowOf(null)
+
     val uiState: StateFlow<ChatUiState> = combine(
         localState,
         chatRepo.sessionsFlow,
@@ -125,7 +138,13 @@ class ChatViewModel(
         activeSessionIdFlow,
         prefsRepo.prefsFlow
     ) { local, sessions, messages, sessionId, prefs ->
-        val hasKey = apiKeyStore.hasProviderKey(prefs.activeProvider.name)
+        Triple(local to sessions, messages to sessionId, prefs)
+    }.combine(studioRouteFlow) { (localAndSessions, messagesAndSession, prefs), studioLabel ->
+        val (local, sessions) = localAndSessions
+        val (messages, sessionId) = messagesAndSession
+        val hasStudio = !studioLabel.isNullOrBlank()
+        val hasKey = hasStudio || apiKeyStore.hasProviderKey(prefs.activeProvider.name)
+        val activeLabel = studioLabel ?: prefs.modelFor(prefs.activeProvider)
         local.copy(
             activeSessionId = sessionId,
             sessions = sessions,
@@ -134,10 +153,11 @@ class ChatViewModel(
             statusText = when {
                 local.isStreaming && local.activeMediaTask == MediaIntent.IMAGE -> "Image ban rahi hai (${mediaRouter.activeImageProviderLabel()})..."
                 local.isStreaming && local.activeMediaTask == MediaIntent.VIDEO -> "Video ban raha hai (${mediaRouter.activeVideoProviderLabel()})..."
-                local.isStreaming -> "LYRA likh rahi hai (${local.streamingModelLabel ?: prefs.modelFor(prefs.activeProvider)})..."
+                local.isStreaming -> "LYRA likh rahi hai (${local.streamingModelLabel ?: activeLabel})..."
                 !hasKey && !mediaRouter.hasLocalImageProvider() -> "${prefs.activeProvider.label} key missing — Settings me jodo"
-                local.agentToolsEnabled -> "LYRA Unified · ${prefs.modelFor(prefs.activeProvider)}"
-                else -> "LYRA Chat · ${prefs.modelFor(prefs.activeProvider)}"
+                hasStudio -> "LYRA Studio · $activeLabel"
+                local.agentToolsEnabled -> "LYRA Unified · $activeLabel"
+                else -> "LYRA Chat · $activeLabel"
             }
         )
     }.stateIn(
@@ -350,8 +370,8 @@ class ChatViewModel(
 
         viewModelScope.launch {
             val prefs = prefsRepo.getSnapshot()
-            val apiKey = apiKeyStore.getProviderKey(prefs.activeProvider.name)
-            if (apiKey.isNullOrBlank()) {
+            val apiKey = llmRouter.resolveExecutionKey(prefs, apiKeyStore)
+            if (apiKey.isBlank()) {
                 localState.update {
                     it.copy(errorBanner = "Pehle Voice engine me ${prefs.activeProvider.label} API key save karo.")
                 }

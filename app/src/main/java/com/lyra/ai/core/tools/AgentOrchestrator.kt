@@ -33,7 +33,7 @@ class AgentOrchestrator(
         onStepUpdate: (activeTool: String?, summary: String) -> Unit
     ): ToolResult {
         val prefs = prefsRepo.getSnapshot()
-        val apiKey = apiKeyStore.getProviderKey(prefs.activeProvider.name).orEmpty()
+        val apiKey = llmRouter.resolveExecutionKey(prefs, apiKeyStore)
         if (apiKey.isBlank()) {
             return ToolResult(false, "${prefs.activeProvider.label} API key missing hai. Settings me add karo.")
         }

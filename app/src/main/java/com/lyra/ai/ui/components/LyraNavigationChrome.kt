@@ -114,7 +114,8 @@ enum class LyraRoute(val route: String) {
     TYPING_SETTINGS("typing_settings"),
     AGENTIC_MODE("agentic_mode"),
     CODING("coding"),
-    SKILL_CENTER("skill_center")
+    SKILL_CENTER("skill_center"),
+    PROVIDER_STUDIO("provider_studio")
 }
 
 @Composable
