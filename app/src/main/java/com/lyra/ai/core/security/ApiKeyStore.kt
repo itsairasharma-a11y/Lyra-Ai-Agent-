@@ -192,6 +192,18 @@ class ApiKeyStore(context: Context) {
         return !prefs.getString("provider_${providerId.lowercase()}_enc", null).isNullOrBlank()
     }
 
+    suspend fun saveGithubUpdateToken(token: String): Result<String> =
+        saveProviderKeyResult(GITHUB_UPDATE_TOKEN_ID, token)
+
+    suspend fun getGithubUpdateToken(): String? =
+        getProviderKey(GITHUB_UPDATE_TOKEN_ID)
+
+    fun getMaskedGithubUpdateToken(): String? =
+        getMaskedProviderKey(GITHUB_UPDATE_TOKEN_ID)
+
+    fun hasGithubUpdateToken(): Boolean =
+        hasProviderKey(GITHUB_UPDATE_TOKEN_ID)
+
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "lyra_ai_master_aes_key"
@@ -199,5 +211,6 @@ class ApiKeyStore(context: Context) {
         private const val PREFS_NAME = "lyra_secure_keystore_prefs"
         private const val KEY_GEMINI_ENC = "gemini_api_key_enc"
         private const val KEY_GEMINI_LAST4 = "gemini_api_key_last4"
+        private const val GITHUB_UPDATE_TOKEN_ID = "github_update_pat"
     }
 }

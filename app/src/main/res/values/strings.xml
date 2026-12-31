@@ -8,4 +8,13 @@
     <string name="settings_title">Settings</string>
     <string name="voice_engine_title">Voice engine</string>
     <string name="accessibility_service_description">LYRA AI uses Accessibility only when you ask to read the screen, tap, scroll, or type for you. Password fields and secure screens are never read or bypassed.</string>
+    <string name="app_updates_title">App updates</string>
+    <string name="check_for_updates">Check for Updates</string>
+    <string name="update_now">Update Now</string>
+    <string name="install_now">Install Now</string>
+    <string name="allow_install_permission">Allow Install Permission</string>
+    <string name="remind_later">Remind Later</string>
+    <string name="skip_this_version">Skip Version</string>
+    <string name="update_notification_channel_name">App Updates</string>
+    <string name="update_notification_channel_desc">Shows download progress and completion for LYRA AI app updates.</string>
 </resources>

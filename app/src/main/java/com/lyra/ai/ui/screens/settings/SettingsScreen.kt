@@ -84,7 +84,8 @@ fun SettingsScreen(
     onOpenTyping: () -> Unit,
     onOpenAgenticMode: () -> Unit,
     onOpenAccessibilitySetup: () -> Unit,
-    onReopenOnboarding: () -> Unit
+    onReopenOnboarding: () -> Unit,
+    appUpdatesSection: (@Composable () -> Unit)? = null
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val palette = LyraThemeTokens.palette
@@ -361,6 +362,9 @@ fun SettingsScreen(
             }
 
             item { SectionHeader("SYSTEM") }
+            if (appUpdatesSection != null) {
+                item { appUpdatesSection() }
+            }
             item {
                 NeumorphicCard(modifier = Modifier.fillMaxWidth(), contentPadding = 14.dp) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

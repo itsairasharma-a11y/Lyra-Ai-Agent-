@@ -22,6 +22,7 @@ import com.lyra.ai.core.security.ApiKeyStore
 import com.lyra.ai.core.shizuku.ShizukuBridge
 import com.lyra.ai.core.termux.TermuxBridge
 import com.lyra.ai.core.tools.AgentOrchestrator
+import com.lyra.ai.core.update.AppUpdateManager
 import com.lyra.ai.core.tools.SafetyGate
 import com.lyra.ai.core.tools.TaskDispatcher
 import com.lyra.ai.core.tools.TaskPlanner
@@ -183,6 +184,13 @@ class AppContainer(application: Application) {
         unifiedMemory = unifiedMemory,
         codingAssistant = codingAssistant,
         taskDispatcher = taskDispatcher
+    )
+
+    // Unified in-app self-update manager (public GitHub, encrypted private PAT, or custom URL)
+    val appUpdateManager = AppUpdateManager(
+        context = application,
+        prefsRepo = prefsRepo,
+        apiKeyStore = apiKeyStore
     )
 }
 

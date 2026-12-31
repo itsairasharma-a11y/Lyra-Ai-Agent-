@@ -42,6 +42,9 @@ object FeatureFlags {
     // Phase 5 — Enabled
     const val ENABLE_CODING_ASSISTANT = true
 
+    // Direct GitHub / sideloaded self-update system (turn false for Play Store flavor)
+    const val ENABLE_IN_APP_UPDATES = true
+
     val APP_VERSION_NAME: String
         get() = BuildConfig.VERSION_NAME
 

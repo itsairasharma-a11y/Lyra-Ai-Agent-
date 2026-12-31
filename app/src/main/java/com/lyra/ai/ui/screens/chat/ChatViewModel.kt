@@ -28,6 +28,7 @@ import com.lyra.ai.core.security.ApiKeyStore
 import com.lyra.ai.core.shizuku.ShizukuBridge
 import com.lyra.ai.core.termux.TermuxBridge
 import com.lyra.ai.core.tools.TaskDispatcher
+import com.lyra.ai.core.update.AppUpdateManager
 import com.lyra.ai.core.voice.LyraLiveService
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -73,7 +74,8 @@ class ChatViewModel(
     private val termuxBridge: TermuxBridge? = null,
     private val shizukuBridge: ShizukuBridge? = null,
     private val unifiedMemory: UnifiedMemoryEngine? = null,
-    private val unifiedBrain: LyraUnifiedBrain? = null
+    private val unifiedBrain: LyraUnifiedBrain? = null,
+    private val appUpdateManager: AppUpdateManager? = null
 ) : ViewModel() {
 
     val brainState: StateFlow<UnifiedBrainState> = unifiedBrain?.state
@@ -310,6 +312,25 @@ class ChatViewModel(
                 chatRepo.updateSessionTitleIfFirst(sessionId, text.ifBlank { attachment?.name ?: "Nayi baat" })
             }
 
+            // Unified Chat hook for in-app updates (shares the exact same AppUpdateManager state)
+            if (attachment == null && appUpdateManager != null && looksLikeUpdateQuery(text)) {
+                appUpdateManager.checkForUpdate(manual = true)
+                val summary = appUpdateManager.formatChatSummary()
+                chatRepo.addMessage(
+                    sessionId = sessionId,
+                    role = "model",
+                    content = summary
+                )
+                localState.update {
+                    it.copy(
+                        input = if (overrideText == null) "" else it.input,
+                        pendingAttachment = null,
+                        errorBanner = null
+                    )
+                }
+                return@launch
+            }
+
             // Route obvious executable phone/Termux/web actions without killing active dev jobs.
             val devRunning = codingAssistant?.state?.value?.running == true
             val shouldDispatchAction = localState.value.agentToolsEnabled &&
@@ -541,5 +562,19 @@ class ChatViewModel(
                 activeSessionIdFlow.value = chatRepo.getOrCreateActiveSession()
             }
         }
+    }
+
+    private fun looksLikeUpdateQuery(text: String): Boolean {
+        val lower = text.lowercase()
+        val hasUpdateWord = lower.contains("update") || lower.contains("version")
+        val hasAppIntent = lower.contains("check") ||
+            lower.contains("naya") ||
+            lower.contains("latest") ||
+            lower.contains("new ") ||
+            lower.contains("aaya") ||
+            lower.contains("available") ||
+            lower.contains("app ") ||
+            lower.contains("lyra")
+        return hasUpdateWord && hasAppIntent && text.length <= 80
     }
 }

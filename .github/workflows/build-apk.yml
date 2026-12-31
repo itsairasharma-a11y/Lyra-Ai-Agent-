@@ -178,16 +178,75 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Prepare APK files for GitHub Release
+      - name: Prepare APK files & update.json for GitHub Release
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch')
+        env:
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          DEBUG_CERT_SHA256: ${{ steps.signing.outputs.sha256 }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           mkdir -p release-assets
-          cp app/build/outputs/apk/debug/app-debug.apk "release-assets/LYRA-AI-v${{ steps.version.outputs.name }}-debug.apk"
+          DEBUG_APK_NAME="LYRA-AI-v${VERSION_NAME}-debug.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "release-assets/${DEBUG_APK_NAME}"
+
+          CHANNEL="debug"
+          PRIMARY_APK_NAME="${DEBUG_APK_NAME}"
+          CERT_SHA256="${DEBUG_CERT_SHA256}"
+
           if [ -f app/build/outputs/apk/release/app-release.apk ]; then
-            cp app/build/outputs/apk/release/app-release.apk "release-assets/LYRA-AI-v${{ steps.version.outputs.name }}-release.apk"
+            RELEASE_APK_NAME="LYRA-AI-v${VERSION_NAME}-release.apk"
+            cp app/build/outputs/apk/release/app-release.apk "release-assets/${RELEASE_APK_NAME}"
+            APKSIGNER="$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -n "$APKSIGNER" ]; then
+              REL_CERT="$("$APKSIGNER" verify --print-certs "release-assets/${RELEASE_APK_NAME}" 2>/dev/null | awk -F'SHA-256 digest: ' '/SHA-256 digest:/ {print $2; exit}' || true)"
+              if [ -n "$REL_CERT" ]; then
+                CERT_SHA256="$REL_CERT"
+              fi
+            fi
+            CHANNEL="release"
+            PRIMARY_APK_NAME="${RELEASE_APK_NAME}"
           fi
 
-      - name: Publish APK to GitHub Releases
+          PRIMARY_PATH="release-assets/${PRIMARY_APK_NAME}"
+          APK_SIZE="$(wc -c < "$PRIMARY_PATH" | tr -d ' ')"
+          APK_SHA256="$(sha256sum "$PRIMARY_PATH" | awk '{print $1}')"
+          PUBLISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          COMMIT_MSG="$(git log -1 --pretty=%s | head -c 240)"
+          APK_URL="https://github.com/${REPO}/releases/download/v${VERSION_NAME}/${PRIMARY_APK_NAME}"
+
+          export PRIMARY_APK_NAME APK_SIZE APK_SHA256 PUBLISHED_AT COMMIT_MSG APK_URL CHANNEL CERT_SHA256
+          python3 - <<'PY'
+          import json, os, re
+
+          def normalize_hex(raw: str) -> str:
+              return re.sub(r"[^0-9a-fA-F]", "", raw or "").lower()
+
+          version_name = os.environ["VERSION_NAME"]
+          version_code = int(os.environ["VERSION_CODE"])
+          manifest = {
+              "versionCode": version_code,
+              "versionName": version_name,
+              "channel": os.environ["CHANNEL"],
+              "apkName": os.environ["PRIMARY_APK_NAME"],
+              "apkUrl": os.environ["APK_URL"],
+              "sizeBytes": int(os.environ["APK_SIZE"]),
+              "sha256": normalize_hex(os.environ["APK_SHA256"]),
+              "signingCertSha256": normalize_hex(os.environ["CERT_SHA256"]),
+              "releaseNotes": f"LYRA AI v{version_name} (Build {version_code})\n\n• {os.environ.get('COMMIT_MSG', 'Latest improvements and fixes')}",
+              "publishedAt": os.environ["PUBLISHED_AT"],
+              "mandatory": False,
+              "commitSha": os.environ.get("COMMIT_SHA", "")[:12],
+          }
+          with open("release-assets/update.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+          print("Generated release-assets/update.json:")
+          print(json.dumps(manifest, indent=2))
+          PY
+
+      - name: Publish APK & update.json to GitHub Releases
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch')
         uses: softprops/action-gh-release@v2
         with:
@@ -197,6 +256,8 @@ jobs:
             Automated APK build **v${{ steps.version.outputs.name }}** (`versionCode=${{ steps.version.outputs.code }}`) from commit `${{ github.sha }}`.
             Debug signing cert SHA-256: `${{ steps.signing.outputs.sha256 }}`
             Download `LYRA-AI-v${{ steps.version.outputs.name }}-debug.apk` to update seamlessly over any previous build signed with the same key.
+            Machine-readable manifest attached: `update.json`.
           make_latest: "true"
-          files: release-assets/*.apk
-
+          files: |
+            release-assets/*.apk
+            release-assets/update.json

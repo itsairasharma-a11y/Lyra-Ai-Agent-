@@ -49,12 +49,19 @@ import com.lyra.ai.core.browser.BrowserController
 import com.lyra.ai.core.tools.impl.PlayMusicTool
 import com.lyra.ai.core.voice.LiveVoiceState
 import com.lyra.ai.core.voice.LyraLiveService
+import com.lyra.ai.core.config.FeatureFlags
+import com.lyra.ai.core.update.UpdateConfig
+import com.lyra.ai.core.update.UpdateUiState
+import com.lyra.ai.ui.components.HomeUpdateBanner
 import com.lyra.ai.ui.components.LyraBackground
 import com.lyra.ai.ui.components.LyraBottomBar
 import com.lyra.ai.ui.components.LyraDrawerContent
 import com.lyra.ai.ui.components.LyraRoute
 import com.lyra.ai.ui.components.RainbowGlowBorderOverlay
 import com.lyra.ai.ui.components.SafetyApprovalBanner
+import com.lyra.ai.ui.components.SettingsAppUpdatesSection
+import com.lyra.ai.ui.components.UpdateBottomSheet
+import com.lyra.ai.ui.components.UpdateSourceConfigDialog
 import com.lyra.ai.ui.screens.SplashScreen
 import com.lyra.ai.ui.screens.accessibility.AccessibilitySetupScreen
 import com.lyra.ai.ui.screens.agentic.AgenticModeScreen
@@ -89,6 +96,10 @@ fun LyraAppRoot(container: AppContainer) {
     val prefs by container.prefsRepo.prefsFlow.collectAsStateWithLifecycle(initialValue = null)
     val safetyRequest by container.safetyGate.pendingRequest.collectAsStateWithLifecycle()
     val liveSnapshot by LyraLiveService.snapshot.collectAsStateWithLifecycle()
+    val updateState by container.appUpdateManager.state.collectAsStateWithLifecycle()
+    val updateConfig by container.prefsRepo.updateConfigFlow.collectAsStateWithLifecycle(initialValue = UpdateConfig())
+    val codingState by container.codingAssistant.state.collectAsStateWithLifecycle()
+    val keyVersion by container.apiKeyStore.keyVersion.collectAsStateWithLifecycle()
     val themeMode = prefs?.themeMode ?: ThemeMode.DARK
     val isLiveActive = liveSnapshot.state in setOf(
         LiveVoiceState.CONNECTING,
@@ -96,6 +107,12 @@ fun LyraAppRoot(container: AppContainer) {
         LiveVoiceState.THINKING,
         LiveVoiceState.SPEAKING
     )
+    val isBusyLiveOrBuild = isLiveActive || codingState.running
+    var showUpdateSheet by remember { mutableStateOf(false) }
+    var showUpdateSourceDialog by remember { mutableStateOf(false) }
+    val maskedUpdateToken = remember(keyVersion) {
+        container.apiKeyStore.getMaskedGithubUpdateToken()
+    }
 
     val factory = remember(container) {
         object : ViewModelProvider.Factory {
@@ -130,7 +147,8 @@ fun LyraAppRoot(container: AppContainer) {
                             container.termuxBridge,
                             container.shizukuBridge,
                             container.unifiedMemory,
-                            container.unifiedBrain
+                            container.unifiedBrain,
+                            container.appUpdateManager
                         ) as T
                     modelClass.isAssignableFrom(YaadeinViewModel::class.java) ->
                         YaadeinViewModel(
@@ -175,6 +193,24 @@ fun LyraAppRoot(container: AppContainer) {
         LaunchedEffect(Unit) {
             BrowserController.openBrowserEvents.collect {
                 navController.navigate(LyraRoute.BROWSER.route) { launchSingleTop = true }
+            }
+        }
+
+        LaunchedEffect(Unit) {
+            if (FeatureFlags.ENABLE_IN_APP_UPDATES) {
+                container.appUpdateManager.cleanupStaleCache()
+                container.appUpdateManager.checkForUpdate(
+                    manual = false,
+                    isBusyLiveOrBuild = isBusyLiveOrBuild
+                )
+            }
+        }
+
+        LaunchedEffect(updateState) {
+            if (updateState is UpdateUiState.ReadyToInstall || updateState is UpdateUiState.NeedsInstallPermission) {
+                if (!isBusyLiveOrBuild) {
+                    showUpdateSheet = true
+                }
             }
         }
 
@@ -409,7 +445,18 @@ fun LyraAppRoot(container: AppContainer) {
                                             scope.launch {
                                                 PlayMusicTool(container.prefsRepo).execute(context, mapOf("query" to query))
                                             }
-                                        }
+                                        },
+                                        updateBanner = if (FeatureFlags.ENABLE_IN_APP_UPDATES) {
+                                            {
+                                                HomeUpdateBanner(
+                                                    updateState = updateState,
+                                                    updateConfig = updateConfig,
+                                                    isSuppressed = isBusyLiveOrBuild,
+                                                    onOpenSheet = { showUpdateSheet = true },
+                                                    onSnooze = { container.appUpdateManager.snoozeUpdate() }
+                                                )
+                                            }
+                                        } else null
                                     )
                                 }
 
@@ -533,7 +580,25 @@ fun LyraAppRoot(container: AppContainer) {
                                                 navController.navigate(LyraRoute.ONBOARDING.route) {
                                                     popUpTo(LyraRoute.HOME.route) { inclusive = true }
                                                 }
-                                            }
+                                            },
+                                            appUpdatesSection = if (FeatureFlags.ENABLE_IN_APP_UPDATES) {
+                                                {
+                                                    SettingsAppUpdatesSection(
+                                                        installedVersionName = container.appUpdateManager.installedVersionName,
+                                                        installedVersionCode = container.appUpdateManager.installedVersionCode,
+                                                        installedCertShort = container.appUpdateManager.installedCertShort,
+                                                        installedCertFull = container.appUpdateManager.installedCertSha256,
+                                                        config = updateConfig,
+                                                        updateState = updateState,
+                                                        maskedToken = maskedUpdateToken,
+                                                        onCheckNow = { container.appUpdateManager.checkForUpdate(manual = true) },
+                                                        onOpenSheet = { showUpdateSheet = true },
+                                                        onOpenSourceConfig = { showUpdateSourceDialog = true },
+                                                        onToggleAutoCheck = { scope.launch { container.prefsRepo.setUpdateAutoCheck(it) } },
+                                                        onToggleWifiOnly = { scope.launch { container.prefsRepo.setUpdateWifiOnly(it) } }
+                                                    )
+                                                }
+                                            } else null
                                         )
                                     }
                                 }
@@ -618,6 +683,7 @@ fun LyraAppRoot(container: AppContainer) {
                         canOverlay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                             Settings.canDrawOverlays(context)
                         } else true
+                        container.appUpdateManager.onAppResumed()
                         onPauseOrDispose {}
                     }
                     if (!canOverlay) {
@@ -639,6 +705,41 @@ fun LyraAppRoot(container: AppContainer) {
                                 .align(Alignment.BottomCenter)
                                 .windowInsetsPadding(WindowInsets.navigationBars)
                                 .padding(bottom = if (showMainChrome) 76.dp else 12.dp)
+                        )
+                    }
+
+                    if (FeatureFlags.ENABLE_IN_APP_UPDATES && showUpdateSheet) {
+                        UpdateBottomSheet(
+                            installedVersionName = container.appUpdateManager.installedVersionName,
+                            installedVersionCode = container.appUpdateManager.installedVersionCode,
+                            state = updateState,
+                            onDismiss = { showUpdateSheet = false },
+                            onStartDownload = { manifest ->
+                                container.appUpdateManager.startOrResumeDownload(manifest)
+                            },
+                            onPauseDownload = { container.appUpdateManager.pauseDownload() },
+                            onCancelDownload = { manifest -> container.appUpdateManager.cancelDownload(manifest) },
+                            onOpenPermissionSettings = { container.appUpdateManager.openInstallPermissionSettings() },
+                            onInstallNow = { apkFile ->
+                                container.appUpdateManager.launchInstall(apkFile)
+                            },
+                            onSkipVersion = { code -> container.appUpdateManager.skipVersion(code) },
+                            onSnooze = { container.appUpdateManager.snoozeUpdate() },
+                            onRetryCheck = { container.appUpdateManager.checkForUpdate(manual = true) },
+                            onOpenSourceConfig = { showUpdateSourceDialog = true },
+                            onDismissError = { container.appUpdateManager.dismissError() }
+                        )
+                    }
+
+                    if (FeatureFlags.ENABLE_IN_APP_UPDATES && showUpdateSourceDialog) {
+                        UpdateSourceConfigDialog(
+                            config = updateConfig,
+                            maskedToken = maskedUpdateToken,
+                            onDismiss = { showUpdateSourceDialog = false },
+                            onSave = { mode, repo, url, token ->
+                                container.appUpdateManager.saveSourceSettings(mode, repo, url, token)
+                            },
+                            onClearToken = { container.appUpdateManager.clearGithubToken() }
                         )
                     }
                 }

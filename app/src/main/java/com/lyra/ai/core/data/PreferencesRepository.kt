@@ -12,6 +12,8 @@ import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.lyra.ai.core.llm.GeminiClient
 import com.lyra.ai.core.llm.LlmProviderType
+import com.lyra.ai.core.update.UpdateConfig
+import com.lyra.ai.core.update.UpdateSourceMode
 import com.lyra.ai.core.voice.GeminiLiveClient
 import com.lyra.ai.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
@@ -190,7 +192,24 @@ class PreferencesRepository(private val context: Context) {
         )
     }
 
+    val updateConfigFlow: Flow<UpdateConfig> = context.lyraDataStore.data.map { p ->
+        val mode = UpdateSourceMode.entries.firstOrNull { it.name == p[KEY_UPDATE_SOURCE_MODE] }
+            ?: UpdateSourceMode.PUBLIC_GITHUB
+        UpdateConfig(
+            sourceMode = mode,
+            githubRepo = p[KEY_UPDATE_GITHUB_REPO]?.takeIf { it.isNotBlank() } ?: UpdateConfig.DEFAULT_GITHUB_REPO,
+            customManifestUrl = p[KEY_UPDATE_CUSTOM_URL] ?: "",
+            autoCheckEnabled = p[KEY_UPDATE_AUTO_CHECK] ?: true,
+            wifiOnly = p[KEY_UPDATE_WIFI_ONLY] ?: false,
+            lastCheckAtMs = p[KEY_UPDATE_LAST_CHECK_MS] ?: 0L,
+            lastEtag = p[KEY_UPDATE_LAST_ETAG] ?: "",
+            skippedVersionCode = p[KEY_UPDATE_SKIPPED_CODE] ?: 0,
+            snoozeUntilMs = p[KEY_UPDATE_SNOOZE_UNTIL_MS] ?: 0L
+        )
+    }
+
     suspend fun getSnapshot(): UserPrefs = prefsFlow.first()
+    suspend fun getUpdateConfig(): UpdateConfig = updateConfigFlow.first()
 
     suspend fun setUserName(name: String) = editPrefs { it[KEY_USER_NAME] = name.trim() }
     suspend fun setLanguage(lang: LyraLanguage) = editPrefs { it[KEY_LANGUAGE] = lang.name }
@@ -269,6 +288,25 @@ class PreferencesRepository(private val context: Context) {
     suspend fun setMood(label: String, note: String) = editPrefs {
         it[KEY_MOOD_LABEL] = label.trim()
         it[KEY_MOOD_NOTE] = note.trim()
+    }
+
+    suspend fun setUpdateAutoCheck(enabled: Boolean) = editPrefs { it[KEY_UPDATE_AUTO_CHECK] = enabled }
+    suspend fun setUpdateWifiOnly(enabled: Boolean) = editPrefs { it[KEY_UPDATE_WIFI_ONLY] = enabled }
+    suspend fun setUpdateSource(mode: UpdateSourceMode, githubRepo: String, customUrl: String) = editPrefs {
+        it[KEY_UPDATE_SOURCE_MODE] = mode.name
+        it[KEY_UPDATE_GITHUB_REPO] = githubRepo.trim().ifBlank { UpdateConfig.DEFAULT_GITHUB_REPO }
+        it[KEY_UPDATE_CUSTOM_URL] = customUrl.trim()
+        it[KEY_UPDATE_LAST_ETAG] = ""
+    }
+    suspend fun setUpdateLastCheck(checkedAtMs: Long, etag: String) = editPrefs {
+        it[KEY_UPDATE_LAST_CHECK_MS] = checkedAtMs
+        it[KEY_UPDATE_LAST_ETAG] = etag
+    }
+    suspend fun setSkippedUpdateVersionCode(versionCode: Int) = editPrefs {
+        it[KEY_UPDATE_SKIPPED_CODE] = versionCode.coerceAtLeast(0)
+    }
+    suspend fun setUpdateSnoozeUntil(untilMs: Long) = editPrefs {
+        it[KEY_UPDATE_SNOOZE_UNTIL_MS] = untilMs.coerceAtLeast(0L)
     }
 
     suspend fun incrementUsage() {
@@ -359,6 +397,15 @@ class PreferencesRepository(private val context: Context) {
         private val KEY_USAGE_WEEK = intPreferencesKey("usage_week")
         private val KEY_USAGE_DAY_KEY = stringPreferencesKey("usage_day_key")
         private val KEY_USAGE_WEEK_KEY = stringPreferencesKey("usage_week_key")
+        private val KEY_UPDATE_SOURCE_MODE = stringPreferencesKey("update_source_mode")
+        private val KEY_UPDATE_GITHUB_REPO = stringPreferencesKey("update_github_repo")
+        private val KEY_UPDATE_CUSTOM_URL = stringPreferencesKey("update_custom_url")
+        private val KEY_UPDATE_AUTO_CHECK = booleanPreferencesKey("update_auto_check")
+        private val KEY_UPDATE_WIFI_ONLY = booleanPreferencesKey("update_wifi_only")
+        private val KEY_UPDATE_LAST_CHECK_MS = longPreferencesKey("update_last_check_ms")
+        private val KEY_UPDATE_LAST_ETAG = stringPreferencesKey("update_last_etag")
+        private val KEY_UPDATE_SKIPPED_CODE = intPreferencesKey("update_skipped_version_code")
+        private val KEY_UPDATE_SNOOZE_UNTIL_MS = longPreferencesKey("update_snooze_until_ms")
         private val KEY_UPDATED_AT = longPreferencesKey("updated_at")
     }
 }

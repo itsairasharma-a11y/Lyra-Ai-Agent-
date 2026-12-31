@@ -96,7 +96,8 @@ fun HomeScreen(
     onOpenCalling: () -> Unit,
     onOpenJournal: () -> Unit,
     onOpenNotifications: () -> Unit,
-    onPlayMusic: (String) -> Unit
+    onPlayMusic: (String) -> Unit,
+    updateBanner: (@Composable () -> Unit)? = null
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val liveSnapshot by LyraLiveService.snapshot.collectAsStateWithLifecycle()
@@ -256,6 +257,11 @@ fun HomeScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+            }
+
+            if (updateBanner != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                updateBanner()
             }
 
             // Live multi-task checklist card with red STOP button
