@@ -217,6 +217,7 @@ fun LyraAppRoot(
     val yaadeinVm: YaadeinViewModel = viewModel(factory = factory)
     val settingsVm: SettingsViewModel = viewModel(factory = factory)
     val terminalVm: TerminalViewModel = viewModel(factory = factory)
+    val chatUiState by chatVm.uiState.collectAsStateWithLifecycle()
 
     LyraTheme(
         themeMode = themeMode,
@@ -299,6 +300,13 @@ fun LyraAppRoot(
                     LyraDrawerContent(
                         userName = prefs?.userName.orEmpty(),
                         currentRoute = currentRoute,
+                        sessions = chatUiState.sessions,
+                        activeSessionId = chatUiState.activeSessionId,
+                        onNewChat = chatVm::startNewSession,
+                        onSelectSession = chatVm::selectSession,
+                        onDeleteSession = chatVm::deleteSession,
+                        onRenameSession = chatVm::renameSession,
+                        onBranchSession = chatVm::branchSession,
                         onNavigate = { route ->
                             if (route in setOf(
                                     LyraRoute.VOICE_ENGINE,

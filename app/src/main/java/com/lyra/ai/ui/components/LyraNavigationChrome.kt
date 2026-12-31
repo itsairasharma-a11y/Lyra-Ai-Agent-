@@ -33,7 +33,10 @@ import androidx.compose.material.icons.outlined.AutoMode
 import androidx.compose.material.icons.outlined.Book
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DocumentScanner
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.Language
@@ -44,16 +47,26 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.rounded.AccountTree
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -73,10 +86,15 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lyra.ai.core.config.FeatureFlags
+import com.lyra.ai.core.data.db.ChatSessionEntity
 import com.lyra.ai.ui.theme.LyraThemeTokens
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 enum class LyraRoute(val route: String) {
     SPLASH("splash"),
@@ -289,11 +307,23 @@ private fun BottomTabItem(
 fun LyraDrawerContent(
     userName: String,
     currentRoute: String?,
+    sessions: List<ChatSessionEntity> = emptyList(),
+    activeSessionId: Long = -1L,
+    onNewChat: () -> Unit = {},
+    onSelectSession: (Long) -> Unit = {},
+    onDeleteSession: (Long) -> Unit = {},
+    onRenameSession: (Long, String) -> Unit = { _, _ -> },
+    onBranchSession: (Long) -> Unit = {},
     onNavigate: (LyraRoute) -> Unit,
     onClose: () -> Unit
 ) {
     val palette = LyraThemeTokens.palette
     var searchQuery by remember { mutableStateOf("") }
+    var showAllSessions by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<ChatSessionEntity?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    val dateFormat = remember { SimpleDateFormat("d MMM, h:mm a", Locale.getDefault()) }
+
     val filtered = remember(searchQuery) {
         val q = searchQuery.trim()
         if (q.isEmpty()) emptyList()
@@ -301,15 +331,23 @@ fun LyraDrawerContent(
             it.title.contains(q, ignoreCase = true) || it.subtitle.contains(q, ignoreCase = true)
         }
     }
+    val filteredSessions = remember(searchQuery, sessions) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) sessions
+        else sessions.filter { it.title.contains(q, ignoreCase = true) }
+    }
+    val sessionTitlesById = remember(sessions) {
+        sessions.associate { it.id to it.title }
+    }
 
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(292.dp)
+            .width(304.dp)
             .background(Brush.verticalGradient(listOf(palette.bgTop, palette.bgBottom)))
             .windowInsetsPadding(WindowInsets.statusBars)
             .windowInsetsPadding(WindowInsets.navigationBars)
-            .padding(horizontal = 18.dp, vertical = 16.dp)
+            .padding(horizontal = 16.dp, vertical = 14.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
@@ -332,7 +370,7 @@ fun LyraDrawerContent(
             }
         }
 
-        Spacer(modifier = Modifier.height(18.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         Row(
             modifier = Modifier
@@ -344,11 +382,17 @@ fun LyraDrawerContent(
                 .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Icons.Outlined.Search, contentDescription = "Search settings", tint = palette.textSecondary, modifier = Modifier.size(20.dp))
+            Icon(Icons.Outlined.Search, contentDescription = "Search settings and sessions", tint = palette.textSecondary, modifier = Modifier.size(20.dp))
             Spacer(modifier = Modifier.width(8.dp))
             Box(modifier = Modifier.weight(1f)) {
                 if (searchQuery.isEmpty()) {
-                    Text("Settings me dhundo", color = palette.textSecondary, style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "Sessions ya settings dhundo",
+                        color = palette.textSecondary,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
                 BasicTextField(
                     value = searchQuery,
@@ -361,14 +405,43 @@ fun LyraDrawerContent(
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
         Column(
             modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             if (searchQuery.isNotBlank()) {
-                SectionHeader("SEARCH RESULTS")
+                SectionHeader("CHAT SESSIONS (${filteredSessions.size})")
+                if (filteredSessions.isEmpty()) {
+                    Text("Koi matching chat nahi mili.", style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                } else {
+                    filteredSessions.take(12).forEach { session ->
+                        DrawerSessionRow(
+                            session = session,
+                            parentTitle = session.parentSessionId?.let { sessionTitlesById[it] },
+                            isActive = session.id == activeSessionId,
+                            formattedTime = dateFormat.format(Date(session.updatedAt)),
+                            onSelect = {
+                                onSelectSession(session.id)
+                                onNavigate(LyraRoute.CHAT)
+                                onClose()
+                            },
+                            onBranch = {
+                                onBranchSession(session.id)
+                                onNavigate(LyraRoute.CHAT)
+                                onClose()
+                            },
+                            onRename = {
+                                renameTarget = session
+                                renameText = session.title
+                            },
+                            onDelete = { onDeleteSession(session.id) }
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                SectionHeader("SETTINGS")
                 if (filtered.isEmpty()) {
                     Text("Koi matching setting nahi mili.", style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary, modifier = Modifier.padding(8.dp))
                 } else {
@@ -390,6 +463,113 @@ fun LyraDrawerContent(
                     }
                 }
             } else {
+                // Quick New Chat button + live Sessions & History list directly inside the 3-line menu
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(
+                            Brush.horizontalGradient(listOf(palette.accentStart, palette.accentPurple, palette.accentEnd))
+                        )
+                        .clickable {
+                            onNewChat()
+                            onNavigate(LyraRoute.CHAT)
+                            onClose()
+                        }
+                        .padding(horizontal = 14.dp)
+                        .testTag("drawer_new_chat_button"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Nayi Chat Session",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = Color.White
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(Icons.Outlined.History, contentDescription = null, tint = palette.accentEnd, modifier = Modifier.size(15.dp))
+                        Text(
+                            text = "SESSIONS & HISTORY",
+                            style = MaterialTheme.typography.labelLarge.copy(fontSize = 11.sp),
+                            color = palette.cyanGlow
+                        )
+                    }
+                    Text(
+                        text = "${sessions.size}",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textSecondary
+                    )
+                }
+
+                if (sessions.isEmpty()) {
+                    Text(
+                        text = "Abhi koi chat session nahi hai.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textSecondary,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                    )
+                } else {
+                    val visibleSessions = if (showAllSessions) sessions else sessions.take(6)
+                    visibleSessions.forEach { session ->
+                        DrawerSessionRow(
+                            session = session,
+                            parentTitle = session.parentSessionId?.let { sessionTitlesById[it] },
+                            isActive = session.id == activeSessionId,
+                            formattedTime = dateFormat.format(Date(session.updatedAt)),
+                            onSelect = {
+                                onSelectSession(session.id)
+                                onNavigate(LyraRoute.CHAT)
+                                onClose()
+                            },
+                            onBranch = {
+                                onBranchSession(session.id)
+                                onNavigate(LyraRoute.CHAT)
+                                onClose()
+                            },
+                            onRename = {
+                                renameTarget = session
+                                renameText = session.title
+                            },
+                            onDelete = { onDeleteSession(session.id) }
+                        )
+                    }
+                    if (sessions.size > 6) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { showAllSessions = !showAllSessions }
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            Text(
+                                text = if (showAllSessions) "Kam sessions dikhao" else "Saari history dekho (${sessions.size})",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = palette.accentEnd
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+                HorizontalDivider(color = palette.outline.copy(alpha = 0.25f))
+
                 DrawerNavRow("Home", Icons.Outlined.Home, currentRoute == LyraRoute.HOME.route, palette.accentEnd) {
                     onNavigate(LyraRoute.HOME); onClose()
                 }
@@ -463,6 +643,163 @@ fun LyraDrawerContent(
         HorizontalDivider(color = palette.outline.copy(alpha = 0.4f))
         Spacer(modifier = Modifier.height(10.dp))
         Text("LYRA AI v${FeatureFlags.APP_VERSION_NAME}", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold), color = palette.cyanGlow)
+    }
+
+    val target = renameTarget
+    if (target != null) {
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            containerColor = palette.cardSurface,
+            title = { Text("Session Rename", color = palette.textPrimary) },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    singleLine = true,
+                    label = { Text("Naya naam") },
+                    modifier = Modifier.fillMaxWidth().testTag("drawer_rename_input")
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (renameText.isNotBlank()) {
+                            onRenameSession(target.id, renameText)
+                        }
+                        renameTarget = null
+                    }
+                ) {
+                    Text("Save", color = palette.accentEnd, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) {
+                    Text("Cancel", color = palette.textSecondary)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun DrawerSessionRow(
+    session: ChatSessionEntity,
+    parentTitle: String?,
+    isActive: Boolean,
+    formattedTime: String,
+    onSelect: () -> Unit,
+    onBranch: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val palette = LyraThemeTokens.palette
+    val isBranch = session.parentSessionId != null
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(
+                if (isActive) palette.accentStart.copy(alpha = if (palette.isDark) 0.24f else 0.14f)
+                else palette.cardSurface.copy(alpha = 0.72f)
+            )
+            .border(
+                width = if (isActive) 1.2.dp else 0.8.dp,
+                color = if (isActive) palette.accentEnd.copy(alpha = 0.65f) else palette.outline.copy(alpha = 0.28f),
+                shape = RoundedCornerShape(14.dp)
+            )
+            .clickable(onClick = onSelect)
+            .padding(start = 10.dp, end = 2.dp, top = 6.dp, bottom = 6.dp)
+            .testTag("drawer_session_row_${session.id}"),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = if (isBranch) Icons.Rounded.AccountTree else Icons.Outlined.ChatBubbleOutline,
+            contentDescription = if (isBranch) "Branched session" else "Chat session",
+            tint = if (isActive) palette.accentEnd else if (isBranch) palette.cyanGlow else palette.textSecondary,
+            modifier = Modifier.size(18.dp)
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Text(
+                    text = session.title,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium
+                    ),
+                    color = if (isActive) palette.textPrimary else palette.textPrimary.copy(alpha = 0.92f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (isBranch) {
+                    Text(
+                        text = "BRANCH",
+                        fontSize = 8.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = palette.cyanGlow,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(palette.cyanGlow.copy(alpha = 0.16f))
+                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                    )
+                }
+            }
+            Text(
+                text = if (parentTitle != null) "$formattedTime · from ${parentTitle.take(16)}" else formattedTime,
+                fontSize = 10.5.sp,
+                color = palette.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Box {
+            IconButton(
+                onClick = { menuExpanded = true },
+                modifier = Modifier.testTag("drawer_session_menu_${session.id}")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreVert,
+                    contentDescription = "Session options",
+                    tint = palette.textSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false }
+            ) {
+                DropdownMenuItem(
+                    text = { Text("Branch banao") },
+                    leadingIcon = { Icon(Icons.Rounded.AccountTree, contentDescription = null) },
+                    onClick = {
+                        menuExpanded = false
+                        onBranch()
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("Rename") },
+                    leadingIcon = { Icon(Icons.Outlined.Edit, contentDescription = null) },
+                    onClick = {
+                        menuExpanded = false
+                        onRename()
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("Delete", color = palette.error) },
+                    leadingIcon = { Icon(Icons.Outlined.DeleteOutline, contentDescription = null, tint = palette.error) },
+                    onClick = {
+                        menuExpanded = false
+                        onDelete()
+                    }
+                )
+            }
+        }
     }
 }
 

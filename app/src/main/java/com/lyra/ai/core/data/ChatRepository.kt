@@ -135,6 +135,60 @@ class ChatRepository(
             dao.updateMessageContent(messageId, content, isError)
         }
 
+    suspend fun renameSession(sessionId: Long, newTitle: String) = withContext(Dispatchers.IO) {
+        val clean = newTitle.trim().replace("\n", " ").take(48)
+        if (clean.isNotEmpty()) {
+            dao.updateSessionMeta(sessionId, clean, System.currentTimeMillis())
+        }
+    }
+
+    /**
+     * Creates a new branched session copying messages from [sourceSessionId] up to and including
+     * [upToMessageId] (or all messages when [upToMessageId] is null). Switches active session to it.
+     */
+    suspend fun branchFromMessage(
+        sourceSessionId: Long,
+        upToMessageId: Long? = null
+    ): Long = withContext(Dispatchers.IO) {
+        val sourceSession = dao.getAllSessions().firstOrNull { it.id == sourceSessionId }
+        val allMsgs = dao.getMessagesForSession(sourceSessionId)
+        val branchMsgs = if (upToMessageId != null && upToMessageId > 0L) {
+            val cutIdx = allMsgs.indexOfFirst { it.id == upToMessageId }
+            if (cutIdx >= 0) allMsgs.subList(0, cutIdx + 1) else allMsgs
+        } else {
+            allMsgs
+        }
+        val actualCutId = branchMsgs.lastOrNull()?.id
+        val now = System.currentTimeMillis()
+        val newTitle = buildBranchTitle(sourceSession?.title ?: "Chat")
+        val newSessionId = dao.insertSession(
+            ChatSessionEntity(
+                title = newTitle,
+                parentSessionId = sourceSessionId,
+                branchFromMessageId = actualCutId,
+                createdAt = now,
+                updatedAt = now
+            )
+        )
+        for (msg in branchMsgs) {
+            dao.insertMessage(
+                ChatMessageEntity(
+                    sessionId = newSessionId,
+                    role = msg.role,
+                    content = msg.content,
+                    attachmentName = msg.attachmentName,
+                    attachmentMime = msg.attachmentMime,
+                    attachmentUri = msg.attachmentUri,
+                    modelUsed = msg.modelUsed,
+                    isError = msg.isError,
+                    timestamp = msg.timestamp
+                )
+            )
+        }
+        _activeSessionId.value = newSessionId
+        newSessionId
+    }
+
     suspend fun clearSession(sessionId: Long) = withContext(Dispatchers.IO) {
         dao.clearMessagesInSession(sessionId)
         dao.updateSessionMeta(sessionId, "Nayi baat", System.currentTimeMillis())
@@ -142,6 +196,18 @@ class ChatRepository(
 
     suspend fun deleteSession(sessionId: Long) = withContext(Dispatchers.IO) {
         dao.deleteSession(sessionId)
+    }
+
+    companion object {
+        internal fun buildBranchTitle(parentTitle: String): String {
+            val base = parentTitle
+                .trim()
+                .replace(Regex("""\s*·\s*Branch(\s*\d+)?$""", RegexOption.IGNORE_CASE), "")
+                .trim()
+                .ifEmpty { "Chat" }
+                .take(28)
+            return "$base · Branch"
+        }
     }
 
     suspend fun exportBackupJson(): String = withContext(Dispatchers.IO) {

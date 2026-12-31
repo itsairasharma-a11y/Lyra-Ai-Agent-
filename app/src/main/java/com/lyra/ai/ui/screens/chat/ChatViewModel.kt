@@ -844,6 +844,38 @@ class ChatViewModel(
         }
     }
 
+    fun renameSession(sessionId: Long, newTitle: String) {
+        viewModelScope.launch {
+            chatRepo.renameSession(sessionId, newTitle)
+            localState.update { it.copy(actionToast = "Session rename ho gaya.") }
+        }
+    }
+
+    fun branchFromMessage(messageId: Long) {
+        val sourceId = activeSessionIdFlow.value
+        if (sourceId <= 0L) return
+        stopStreaming()
+        viewModelScope.launch {
+            val newId = chatRepo.branchFromMessage(sourceId, messageId)
+            activeSessionIdFlow.value = newId
+            chatRepo.setActiveSession(newId)
+            unifiedMemory?.updateShortTerm(activeSessionId = newId, currentGoal = "", activeTaskStatus = "Branched chat")
+            localState.update { it.copy(actionToast = "Nayi branch ban gayi! Yahan se continue karo.") }
+        }
+    }
+
+    fun branchSession(sessionId: Long) {
+        if (sessionId <= 0L) return
+        stopStreaming()
+        viewModelScope.launch {
+            val newId = chatRepo.branchFromMessage(sessionId, null)
+            activeSessionIdFlow.value = newId
+            chatRepo.setActiveSession(newId)
+            unifiedMemory?.updateShortTerm(activeSessionId = newId, currentGoal = "", activeTaskStatus = "Branched chat")
+            localState.update { it.copy(actionToast = "Session branch ready hai!") }
+        }
+    }
+
     private fun looksLikeUpdateQuery(text: String): Boolean {
         val lower = text.lowercase()
         val hasUpdateWord = lower.contains("update") || lower.contains("version")

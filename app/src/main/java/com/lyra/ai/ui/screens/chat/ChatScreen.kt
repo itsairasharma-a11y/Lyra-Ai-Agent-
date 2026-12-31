@@ -42,6 +42,7 @@ import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Menu
@@ -49,6 +50,7 @@ import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MicOff
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -60,6 +62,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -94,6 +97,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.lyra.ai.core.data.MediaStorageHelper
 import com.lyra.ai.core.data.db.ChatMessageEntity
+import com.lyra.ai.core.data.db.ChatSessionEntity
 import com.lyra.ai.core.voice.LiveVoiceState
 import com.lyra.ai.core.voice.LyraLiveService
 import com.lyra.ai.ui.components.LyraTopBar
@@ -122,8 +126,18 @@ fun ChatScreen(
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     var showHistory by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<ChatSessionEntity?>(null) }
+    var renameText by remember { mutableStateOf("") }
     var previewImageUri by remember { mutableStateOf<String?>(null) }
     var previewVideoUri by remember { mutableStateOf<String?>(null) }
+
+    val activeSession = remember(state.sessions, state.activeSessionId) {
+        state.sessions.firstOrNull { it.id == state.activeSessionId }
+    }
+    val parentSession = remember(state.sessions, activeSession) {
+        val pid = activeSession?.parentSessionId
+        if (pid != null) state.sessions.firstOrNull { it.id == pid } else null
+    }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -298,6 +312,44 @@ fun ChatScreen(
             onDiscoverTools = viewModel::runTermuxToolDiscovery
         )
 
+        // Active branch lineage indicator pill (tap to jump back to parent session)
+        if (activeSession?.parentSessionId != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp)
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.cyanGlow.copy(alpha = 0.14f))
+                    .border(1.dp, palette.cyanGlow.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                    .clickable(enabled = parentSession != null) {
+                        parentSession?.let { viewModel.selectSession(it.id) }
+                    }
+                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                    .testTag("chat_active_branch_pill"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AccountTree,
+                    contentDescription = "Branched chat",
+                    tint = palette.cyanGlow,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = if (parentSession != null) {
+                        "Branch of: ${parentSession.title} · tap to open parent"
+                    } else {
+                        "Branched chat: ${activeSession.title}"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
         // Chat / Gemini Image / Gemini Video mode selector strip
         ChatMediaModeStrip(
             selectedMode = state.mediaMode,
@@ -397,7 +449,10 @@ fun ChatScreen(
                             },
                             onShareMedia = { uri, mime ->
                                 MediaStorageHelper.shareMedia(context, uri, mime)
-                            }
+                            },
+                            onBranchMessage = if (message.id > 0L) {
+                                { viewModel.branchFromMessage(message.id) }
+                            } else null
                         )
                     }
                     if (brainState.liveUserPartial.isNotBlank()) {
@@ -690,6 +745,7 @@ fun ChatScreen(
 
     if (showHistory) {
         val dateFormat = remember { SimpleDateFormat("d MMM, h:mm a", Locale.getDefault()) }
+        val titlesById = remember(state.sessions) { state.sessions.associate { it.id to it.title } }
         AlertDialog(
             onDismissRequest = { showHistory = false },
             containerColor = palette.cardSurface,
@@ -699,7 +755,7 @@ fun ChatScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("Chat History", color = palette.textPrimary)
+                    Text("Sessions & History", color = palette.textPrimary)
                     IconButton(onClick = {
                         viewModel.startNewSession()
                         showHistory = false
@@ -713,11 +769,13 @@ fun ChatScreen(
                     Text("Abhi koi purani chat nahi hai.", color = palette.textSecondary)
                 } else {
                     LazyColumn(
-                        modifier = Modifier.heightIn(max = 340.dp),
+                        modifier = Modifier.heightIn(max = 360.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(state.sessions.take(25), key = { it.id }) { session ->
+                        items(state.sessions, key = { it.id }) { session ->
                             val isSelected = session.id == state.activeSessionId
+                            val isBranch = session.parentSessionId != null
+                            val pTitle = session.parentSessionId?.let { titlesById[it] }
                             NeumorphicCard(
                                 cornerRadius = 14.dp,
                                 contentPadding = 10.dp,
@@ -728,18 +786,71 @@ fun ChatScreen(
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = if (isBranch) Icons.Rounded.AccountTree else Icons.Outlined.ChatBubbleOutline,
+                                        contentDescription = null,
+                                        tint = if (isSelected) palette.accentEnd else if (isBranch) palette.cyanGlow else palette.textSecondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
                                     Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Text(
+                                                text = session.title,
+                                                color = if (isSelected) palette.accentEnd else palette.textPrimary,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            if (isBranch) {
+                                                Text(
+                                                    text = "BRANCH",
+                                                    fontSize = 8.5.sp,
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                    color = palette.cyanGlow
+                                                )
+                                            }
+                                        }
                                         Text(
-                                            text = session.title,
-                                            color = if (isSelected) palette.accentEnd else palette.textPrimary,
-                                            style = MaterialTheme.typography.titleMedium,
+                                            text = if (pTitle != null) {
+                                                "${dateFormat.format(Date(session.updatedAt))} · from ${pTitle.take(14)}"
+                                            } else {
+                                                dateFormat.format(Date(session.updatedAt))
+                                            },
+                                            color = palette.textSecondary,
+                                            fontSize = 11.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
-                                        Text(
-                                            text = dateFormat.format(Date(session.updatedAt)),
-                                            color = palette.textSecondary,
-                                            fontSize = 11.sp
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            viewModel.branchSession(session.id)
+                                            showHistory = false
+                                        }
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.AccountTree,
+                                            contentDescription = "Branch session",
+                                            tint = palette.cyanGlow,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            renameTarget = session
+                                            renameText = session.title
+                                        }
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.Edit,
+                                            contentDescription = "Rename chat",
+                                            tint = palette.textSecondary,
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
                                     IconButton(onClick = { viewModel.deleteSession(session.id) }) {
@@ -759,6 +870,40 @@ fun ChatScreen(
             confirmButton = {
                 TextButton(onClick = { showHistory = false }) {
                     Text("Band karo", color = palette.accentEnd, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+    val targetRename = renameTarget
+    if (targetRename != null) {
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            containerColor = palette.cardSurface,
+            title = { Text("Session Rename", color = palette.textPrimary) },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    singleLine = true,
+                    label = { Text("Naya naam") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (renameText.isNotBlank()) {
+                            viewModel.renameSession(targetRename.id, renameText)
+                        }
+                        renameTarget = null
+                    }
+                ) {
+                    Text("Save", color = palette.accentEnd, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) {
+                    Text("Cancel", color = palette.textSecondary)
                 }
             }
         )
@@ -910,7 +1055,8 @@ private fun ChatBubble(
     onOpenImage: (String) -> Unit = {},
     onOpenVideo: (String) -> Unit = {},
     onSaveMedia: (uri: String, name: String, mime: String) -> Unit = { _, _, _ -> },
-    onShareMedia: (uri: String, mime: String) -> Unit = { _, _ -> }
+    onShareMedia: (uri: String, mime: String) -> Unit = { _, _ -> },
+    onBranchMessage: (() -> Unit)? = null
 ) {
     val palette = LyraThemeTokens.palette
     val isUser = message.role == "user"
@@ -1044,6 +1190,39 @@ private fun ChatBubble(
                     color = if (isUser) Color.White else palette.textPrimary,
                     style = MaterialTheme.typography.bodyLarge
                 )
+            }
+
+            if (onBranchMessage != null && !isUser && !message.isError) {
+                Row(
+                    modifier = Modifier.padding(top = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(50))
+                            .background(palette.cardSurface.copy(alpha = 0.65f))
+                            .border(0.8.dp, palette.cyanGlow.copy(alpha = 0.35f), RoundedCornerShape(50))
+                            .clickable(onClick = onBranchMessage)
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                            .testTag("chat_branch_message_button"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AccountTree,
+                            contentDescription = "Branch from this reply",
+                            tint = palette.cyanGlow,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = "Branch",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.cyanGlow
+                        )
+                    }
+                }
             }
         }
     }

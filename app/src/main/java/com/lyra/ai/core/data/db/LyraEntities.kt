@@ -9,6 +9,8 @@ import androidx.room.PrimaryKey
 data class ChatSessionEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val title: String,
+    val parentSessionId: Long? = null,
+    val branchFromMessageId: Long? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )
