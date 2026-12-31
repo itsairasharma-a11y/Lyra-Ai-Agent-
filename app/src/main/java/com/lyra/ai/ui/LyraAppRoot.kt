@@ -89,9 +89,16 @@ import com.lyra.ai.ui.screens.onboarding.OnboardingScreen
 import com.lyra.ai.ui.screens.onboarding.OnboardingViewModel
 import com.lyra.ai.ui.screens.scan.ScanScreen
 import com.lyra.ai.ui.screens.settings.ActionLogScreen
+import com.lyra.ai.ui.screens.settings.AdvancedSettingsScreen
+import com.lyra.ai.ui.screens.settings.AppearanceSettingsScreen
+import com.lyra.ai.ui.screens.settings.AssistantSettingsScreen
+import com.lyra.ai.ui.screens.settings.DataBackupSettingsScreen
+import com.lyra.ai.ui.screens.settings.PersonalSettingsScreen
 import com.lyra.ai.ui.screens.settings.SettingsScreen
 import com.lyra.ai.ui.screens.settings.SettingsViewModel
+import com.lyra.ai.ui.screens.settings.SkillsSettingsScreen
 import com.lyra.ai.ui.screens.settings.TypingSettingsScreen
+import com.lyra.ai.ui.screens.settings.UpdatesSettingsScreen
 import com.lyra.ai.ui.screens.settings.VoiceEngineScreen
 import com.lyra.ai.ui.screens.terminal.TerminalScreen
 import com.lyra.ai.ui.screens.terminal.TerminalViewModel
@@ -321,7 +328,14 @@ fun LyraAppRoot(
                                     LyraRoute.TYPING_SETTINGS,
                                     LyraRoute.AGENTIC_MODE,
                                     LyraRoute.CODING,
-                                    LyraRoute.SETTINGS
+                                    LyraRoute.SETTINGS,
+                                    LyraRoute.SETTINGS_PERSONAL,
+                                    LyraRoute.SETTINGS_ASSISTANT,
+                                    LyraRoute.SETTINGS_SKILLS,
+                                    LyraRoute.SETTINGS_DATA,
+                                    LyraRoute.SETTINGS_ADVANCED,
+                                    LyraRoute.SETTINGS_APPEARANCE,
+                                    LyraRoute.SETTINGS_UPDATES
                                 )
                             ) {
                                 navController.navigate(route.route) { launchSingleTop = true }
@@ -619,17 +633,17 @@ fun LyraAppRoot(
                                         SettingsScreen(
                                             viewModel = settingsVm,
                                             onOpenMenu = { scope.launch { drawerState.open() } },
+                                            onOpenPersonal = {
+                                                navController.navigate(LyraRoute.SETTINGS_PERSONAL.route) { launchSingleTop = true }
+                                            },
+                                            onOpenAssistant = {
+                                                navController.navigate(LyraRoute.SETTINGS_ASSISTANT.route) { launchSingleTop = true }
+                                            },
                                             onOpenVoiceEngine = {
                                                 navController.navigate(LyraRoute.VOICE_ENGINE.route) { launchSingleTop = true }
                                             },
-                                            onOpenActionLog = {
-                                                navController.navigate(LyraRoute.ACTION_LOG.route) { launchSingleTop = true }
-                                            },
-                                            onOpenTerminal = {
-                                                navController.navigate(LyraRoute.TERMINAL.route) { launchSingleTop = true }
-                                            },
-                                            onOpenTouchGuard = {
-                                                navController.navigate(LyraRoute.TOUCH_GUARD.route) { launchSingleTop = true }
+                                            onOpenLiveVoice = {
+                                                navController.navigate(LyraRoute.CALLING.route) { launchSingleTop = true }
                                             },
                                             onOpenTyping = {
                                                 navController.navigate(LyraRoute.TYPING_SETTINGS.route) { launchSingleTop = true }
@@ -637,36 +651,137 @@ fun LyraAppRoot(
                                             onOpenAgenticMode = {
                                                 navController.navigate(LyraRoute.AGENTIC_MODE.route) { launchSingleTop = true }
                                             },
-                                            onOpenAccessibilitySetup = {
-                                                navController.navigate(LyraRoute.ACCESSIBILITY_SETUP.route) { launchSingleTop = true }
+                                            onOpenCoding = {
+                                                navController.navigate(LyraRoute.CODING.route) { launchSingleTop = true }
+                                            },
+                                            onOpenBrowser = {
+                                                navController.navigate(LyraRoute.BROWSER.route) { launchSingleTop = true }
+                                            },
+                                            onOpenJournal = {
+                                                navController.navigate(LyraRoute.JOURNAL.route) { launchSingleTop = true }
+                                            },
+                                            onOpenTerminal = {
+                                                navController.navigate(LyraRoute.TERMINAL.route) { launchSingleTop = true }
+                                            },
+                                            onOpenNotifications = {
+                                                navController.navigate(LyraRoute.NOTIFICATIONS.route) { launchSingleTop = true }
+                                            },
+                                            onOpenSkills = {
+                                                navController.navigate(LyraRoute.SETTINGS_SKILLS.route) { launchSingleTop = true }
+                                            },
+                                            onOpenTouchGuard = {
+                                                navController.navigate(LyraRoute.TOUCH_GUARD.route) { launchSingleTop = true }
+                                            },
+                                            onOpenDataBackup = {
+                                                navController.navigate(LyraRoute.SETTINGS_DATA.route) { launchSingleTop = true }
+                                            },
+                                            onOpenActionLog = {
+                                                navController.navigate(LyraRoute.ACTION_LOG.route) { launchSingleTop = true }
+                                            },
+                                            onOpenAdvanced = {
+                                                navController.navigate(LyraRoute.SETTINGS_ADVANCED.route) { launchSingleTop = true }
+                                            },
+                                            onOpenAppearance = {
+                                                navController.navigate(LyraRoute.SETTINGS_APPEARANCE.route) { launchSingleTop = true }
+                                            },
+                                            onOpenUpdates = {
+                                                navController.navigate(LyraRoute.SETTINGS_UPDATES.route) { launchSingleTop = true }
                                             },
                                             onReopenOnboarding = {
                                                 navController.navigate(LyraRoute.ONBOARDING.route) {
                                                     popUpTo(LyraRoute.HOME.route) { inclusive = true }
                                                 }
                                             },
-                                            appUpdatesSection = if (FeatureFlags.ENABLE_IN_APP_UPDATES) {
-                                                {
-                                                    SettingsAppUpdatesSection(
-                                                        installedVersionName = container.appUpdateManager.installedVersionName,
-                                                        installedVersionCode = container.appUpdateManager.installedVersionCode,
-                                                        installedCertShort = container.appUpdateManager.installedCertShort,
-                                                        installedCertFull = container.appUpdateManager.installedCertSha256,
-                                                        config = updateConfig,
-                                                        updateState = updateState,
-                                                        maskedToken = maskedUpdateToken,
-                                                        onCheckNow = {
-                                                            openSheetAfterManualCheck = true
-                                                            container.appUpdateManager.checkForUpdate(manual = true)
-                                                        },
-                                                        onOpenSheet = { showUpdateSheet = true },
-                                                        onOpenSourceConfig = { showUpdateSourceDialog = true },
-                                                        onToggleAutoCheck = { scope.launch { container.prefsRepo.setUpdateAutoCheck(it) } },
-                                                        onToggleWifiOnly = { scope.launch { container.prefsRepo.setUpdateWifiOnly(it) } }
-                                                    )
-                                                }
-                                            } else null
+                                            hasUpdatesSection = FeatureFlags.ENABLE_IN_APP_UPDATES
                                         )
+                                    }
+                                }
+
+                                composable(LyraRoute.SETTINGS_PERSONAL.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        PersonalSettingsScreen(
+                                            viewModel = settingsVm,
+                                            onOpenVoiceEngine = {
+                                                navController.navigate(LyraRoute.VOICE_ENGINE.route) { launchSingleTop = true }
+                                            },
+                                            onBack = { navController.popBackStack() }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.SETTINGS_ASSISTANT.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        AssistantSettingsScreen(
+                                            viewModel = settingsVm,
+                                            onBack = { navController.popBackStack() }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.SETTINGS_SKILLS.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        SkillsSettingsScreen(
+                                            viewModel = settingsVm,
+                                            onBack = { navController.popBackStack() }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.SETTINGS_DATA.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        DataBackupSettingsScreen(
+                                            viewModel = settingsVm,
+                                            onBack = { navController.popBackStack() }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.SETTINGS_ADVANCED.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        AdvancedSettingsScreen(
+                                            viewModel = settingsVm,
+                                            onOpenAccessibilitySetup = {
+                                                navController.navigate(LyraRoute.ACCESSIBILITY_SETUP.route) { launchSingleTop = true }
+                                            },
+                                            onBack = { navController.popBackStack() }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.SETTINGS_APPEARANCE.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        AppearanceSettingsScreen(
+                                            viewModel = settingsVm,
+                                            onBack = { navController.popBackStack() }
+                                        )
+                                    }
+                                }
+
+                                composable(LyraRoute.SETTINGS_UPDATES.route) {
+                                    Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
+                                        UpdatesSettingsScreen(
+                                            onBack = { navController.popBackStack() }
+                                        ) {
+                                            if (FeatureFlags.ENABLE_IN_APP_UPDATES) {
+                                                SettingsAppUpdatesSection(
+                                                    installedVersionName = container.appUpdateManager.installedVersionName,
+                                                    installedVersionCode = container.appUpdateManager.installedVersionCode,
+                                                    installedCertShort = container.appUpdateManager.installedCertShort,
+                                                    installedCertFull = container.appUpdateManager.installedCertSha256,
+                                                    config = updateConfig,
+                                                    updateState = updateState,
+                                                    maskedToken = maskedUpdateToken,
+                                                    onCheckNow = {
+                                                        openSheetAfterManualCheck = true
+                                                        container.appUpdateManager.checkForUpdate(manual = true)
+                                                    },
+                                                    onOpenSheet = { showUpdateSheet = true },
+                                                    onOpenSourceConfig = { showUpdateSourceDialog = true },
+                                                    onToggleAutoCheck = { scope.launch { container.prefsRepo.setUpdateAutoCheck(it) } },
+                                                    onToggleWifiOnly = { scope.launch { container.prefsRepo.setUpdateWifiOnly(it) } }
+                                                )
+                                            }
+                                        }
                                     }
                                 }
 

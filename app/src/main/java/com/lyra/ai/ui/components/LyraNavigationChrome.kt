@@ -27,26 +27,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.AccessibilityNew
 import androidx.compose.material.icons.outlined.AutoAwesome
-import androidx.compose.material.icons.outlined.AutoMode
-import androidx.compose.material.icons.outlined.Book
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
-import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DocumentScanner
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
-import androidx.compose.material.icons.outlined.Keyboard
-import androidx.compose.material.icons.outlined.Language
-import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Psychology
-import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Shield
-import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -110,6 +100,13 @@ enum class LyraRoute(val route: String) {
     TOUCH_GUARD("touch_guard"),
     TERMINAL("terminal"),
     SETTINGS("settings"),
+    SETTINGS_PERSONAL("settings_personal"),
+    SETTINGS_ASSISTANT("settings_assistant"),
+    SETTINGS_SKILLS("settings_skills"),
+    SETTINGS_DATA("settings_data"),
+    SETTINGS_ADVANCED("settings_advanced"),
+    SETTINGS_APPEARANCE("settings_appearance"),
+    SETTINGS_UPDATES("settings_updates"),
     VOICE_ENGINE("voice_engine"),
     ACTION_LOG("action_log"),
     ACCESSIBILITY_SETUP("accessibility_setup"),
@@ -117,36 +114,6 @@ enum class LyraRoute(val route: String) {
     AGENTIC_MODE("agentic_mode"),
     CODING("coding")
 }
-
-data class DrawerSettingSearchItem(
-    val title: String,
-    val subtitle: String,
-    val route: LyraRoute
-)
-
-private val searchableSettings = listOf(
-    DrawerSettingSearchItem("Personal & Music App", "Naam aur preferred music app package", LyraRoute.SETTINGS),
-    DrawerSettingSearchItem("LYRA Persona & Language", "Hindi, English, Hinglish", LyraRoute.SETTINGS),
-    DrawerSettingSearchItem("Calling / Live Voice", "Real-time duplex voice, live camera aur rainbow glow", LyraRoute.CALLING),
-    DrawerSettingSearchItem("Scan (Camera)", "Object identify, text read aur translation", LyraRoute.SCAN),
-    DrawerSettingSearchItem("Journal", "Dated encrypted voice/text entries", LyraRoute.JOURNAL),
-    DrawerSettingSearchItem("Browser", "In-app WebView aur page reading", LyraRoute.BROWSER),
-    DrawerSettingSearchItem("Notifications", "Reminders, task results aur Touch Guard alerts", LyraRoute.NOTIFICATIONS),
-    DrawerSettingSearchItem("Touch Guard", "Phone security, camera alert aur siren", LyraRoute.TOUCH_GUARD),
-    DrawerSettingSearchItem("Wake word & Ears", "Sensitivity aur pause-after-speak", LyraRoute.VOICE_ENGINE),
-    DrawerSettingSearchItem("Skills & Tool categories", "System, Communication, Memory, Termux", LyraRoute.SETTINGS),
-    DrawerSettingSearchItem("Voice engine & Brain", "Gemini, OpenRouter, DeepSeek, Groq, OpenAI", LyraRoute.VOICE_ENGINE),
-    DrawerSettingSearchItem("Action log", "Approved aur cancelled tool actions", LyraRoute.ACTION_LOG),
-    DrawerSettingSearchItem("Terminal (Termux)", "RUN_COMMAND setup aur self-test", LyraRoute.TERMINAL),
-    DrawerSettingSearchItem("Accessibility Setup", "Screen reading, touch control & Android 13+ help", LyraRoute.ACCESSIBILITY_SETUP),
-    DrawerSettingSearchItem("Typing (Realistic)", "Editors speed, coding toggle aur allowlist", LyraRoute.TYPING_SETTINGS),
-    DrawerSettingSearchItem("Agentic Mode", "Multi-app automation & floating STOP overlay", LyraRoute.AGENTIC_MODE),
-    DrawerSettingSearchItem("Website / Coding", "Termux coding assistant & ~/lyra-workspace/", LyraRoute.CODING),
-    DrawerSettingSearchItem("Trust workspace commands", "Allowlisted workspace commands auto-approve", LyraRoute.SETTINGS),
-    DrawerSettingSearchItem("Backup & Restore", "Chats, Yaadein, routines aur Journal export/import", LyraRoute.SETTINGS),
-    DrawerSettingSearchItem("Theme (Dark / Light)", "Advanced settings me switch", LyraRoute.SETTINGS),
-    DrawerSettingSearchItem("Reopen Setup Wizard", "Onboarding pages 1-6 dobara chalao", LyraRoute.SETTINGS)
-)
 
 @Composable
 fun LyraBottomBar(
@@ -319,18 +286,10 @@ fun LyraDrawerContent(
 ) {
     val palette = LyraThemeTokens.palette
     var searchQuery by remember { mutableStateOf("") }
-    var showAllSessions by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<ChatSessionEntity?>(null) }
     var renameText by remember { mutableStateOf("") }
     val dateFormat = remember { SimpleDateFormat("d MMM, h:mm a", Locale.getDefault()) }
 
-    val filtered = remember(searchQuery) {
-        val q = searchQuery.trim()
-        if (q.isEmpty()) emptyList()
-        else searchableSettings.filter {
-            it.title.contains(q, ignoreCase = true) || it.subtitle.contains(q, ignoreCase = true)
-        }
-    }
     val filteredSessions = remember(searchQuery, sessions) {
         val q = searchQuery.trim()
         if (q.isEmpty()) sessions
@@ -372,6 +331,36 @@ fun LyraDrawerContent(
 
         Spacer(modifier = Modifier.height(14.dp))
 
+        // Quick New Chat button pinned at top of menu
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(
+                    Brush.horizontalGradient(listOf(palette.accentStart, palette.accentPurple, palette.accentEnd))
+                )
+                .clickable {
+                    onNewChat()
+                    onNavigate(LyraRoute.CHAT)
+                    onClose()
+                }
+                .padding(horizontal = 14.dp)
+                .testTag("drawer_new_chat_button"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = "Nayi Chat Session",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = Color.White
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -382,12 +371,12 @@ fun LyraDrawerContent(
                 .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Icons.Outlined.Search, contentDescription = "Search settings and sessions", tint = palette.textSecondary, modifier = Modifier.size(20.dp))
+            Icon(Icons.Outlined.Search, contentDescription = "Search chat sessions", tint = palette.textSecondary, modifier = Modifier.size(20.dp))
             Spacer(modifier = Modifier.width(8.dp))
             Box(modifier = Modifier.weight(1f)) {
                 if (searchQuery.isEmpty()) {
                     Text(
-                        "Sessions ya settings dhundo",
+                        "Chat sessions dhundo...",
                         color = palette.textSecondary,
                         style = MaterialTheme.typography.bodyMedium,
                         maxLines = 1,
@@ -405,244 +394,94 @@ fun LyraDrawerContent(
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(Icons.Outlined.History, contentDescription = null, tint = palette.accentEnd, modifier = Modifier.size(15.dp))
+                Text(
+                    text = if (searchQuery.isNotBlank()) "MATCHING SESSIONS" else "CHAT SESSIONS & HISTORY",
+                    style = MaterialTheme.typography.labelLarge.copy(fontSize = 11.sp),
+                    color = palette.cyanGlow
+                )
+            }
+            Text(
+                text = "${filteredSessions.size}",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = palette.textSecondary
+            )
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
 
         Column(
             modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            if (searchQuery.isNotBlank()) {
-                SectionHeader("CHAT SESSIONS (${filteredSessions.size})")
-                if (filteredSessions.isEmpty()) {
-                    Text("Koi matching chat nahi mili.", style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
-                } else {
-                    filteredSessions.take(12).forEach { session ->
-                        DrawerSessionRow(
-                            session = session,
-                            parentTitle = session.parentSessionId?.let { sessionTitlesById[it] },
-                            isActive = session.id == activeSessionId,
-                            formattedTime = dateFormat.format(Date(session.updatedAt)),
-                            onSelect = {
-                                onSelectSession(session.id)
-                                onNavigate(LyraRoute.CHAT)
-                                onClose()
-                            },
-                            onBranch = {
-                                onBranchSession(session.id)
-                                onNavigate(LyraRoute.CHAT)
-                                onClose()
-                            },
-                            onRename = {
-                                renameTarget = session
-                                renameText = session.title
-                            },
-                            onDelete = { onDeleteSession(session.id) }
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.height(6.dp))
-                SectionHeader("SETTINGS")
-                if (filtered.isEmpty()) {
-                    Text("Koi matching setting nahi mili.", style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary, modifier = Modifier.padding(8.dp))
-                } else {
-                    filtered.forEach { item ->
-                        NeumorphicCard(
-                            cornerRadius = 16.dp,
-                            contentPadding = 12.dp,
-                            onClick = {
-                                onNavigate(item.route)
-                                onClose()
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column {
-                                Text(item.title, style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-                                Text(item.subtitle, style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
-                            }
-                        }
-                    }
-                }
+            if (filteredSessions.isEmpty()) {
+                Text(
+                    text = if (searchQuery.isNotBlank()) "Koi matching chat session nahi mili."
+                    else "Abhi koi chat session nahi hai. Upar se nayi chat shuru karo.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.textSecondary,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
+                )
             } else {
-                // Quick New Chat button + live Sessions & History list directly inside the 3-line menu
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(
-                            Brush.horizontalGradient(listOf(palette.accentStart, palette.accentPurple, palette.accentEnd))
-                        )
-                        .clickable {
-                            onNewChat()
+                filteredSessions.forEach { session ->
+                    DrawerSessionRow(
+                        session = session,
+                        parentTitle = session.parentSessionId?.let { sessionTitlesById[it] },
+                        isActive = session.id == activeSessionId,
+                        formattedTime = dateFormat.format(Date(session.updatedAt)),
+                        onSelect = {
+                            onSelectSession(session.id)
                             onNavigate(LyraRoute.CHAT)
                             onClose()
-                        }
-                        .padding(horizontal = 14.dp)
-                        .testTag("drawer_new_chat_button"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Nayi Chat Session",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = Color.White
+                        },
+                        onBranch = {
+                            onBranchSession(session.id)
+                            onNavigate(LyraRoute.CHAT)
+                            onClose()
+                        },
+                        onRename = {
+                            renameTarget = session
+                            renameText = session.title
+                        },
+                        onDelete = { onDeleteSession(session.id) }
                     )
-                }
-
-                Spacer(modifier = Modifier.height(4.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(Icons.Outlined.History, contentDescription = null, tint = palette.accentEnd, modifier = Modifier.size(15.dp))
-                        Text(
-                            text = "SESSIONS & HISTORY",
-                            style = MaterialTheme.typography.labelLarge.copy(fontSize = 11.sp),
-                            color = palette.cyanGlow
-                        )
-                    }
-                    Text(
-                        text = "${sessions.size}",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = palette.textSecondary
-                    )
-                }
-
-                if (sessions.isEmpty()) {
-                    Text(
-                        text = "Abhi koi chat session nahi hai.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.textSecondary,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
-                    )
-                } else {
-                    val visibleSessions = if (showAllSessions) sessions else sessions.take(6)
-                    visibleSessions.forEach { session ->
-                        DrawerSessionRow(
-                            session = session,
-                            parentTitle = session.parentSessionId?.let { sessionTitlesById[it] },
-                            isActive = session.id == activeSessionId,
-                            formattedTime = dateFormat.format(Date(session.updatedAt)),
-                            onSelect = {
-                                onSelectSession(session.id)
-                                onNavigate(LyraRoute.CHAT)
-                                onClose()
-                            },
-                            onBranch = {
-                                onBranchSession(session.id)
-                                onNavigate(LyraRoute.CHAT)
-                                onClose()
-                            },
-                            onRename = {
-                                renameTarget = session
-                                renameText = session.title
-                            },
-                            onDelete = { onDeleteSession(session.id) }
-                        )
-                    }
-                    if (sessions.size > 6) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { showAllSessions = !showAllSessions }
-                                .padding(horizontal = 10.dp),
-                            contentAlignment = Alignment.CenterStart
-                        ) {
-                            Text(
-                                text = if (showAllSessions) "Kam sessions dikhao" else "Saari history dekho (${sessions.size})",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = palette.accentEnd
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(4.dp))
-                HorizontalDivider(color = palette.outline.copy(alpha = 0.25f))
-
-                DrawerNavRow("Home", Icons.Outlined.Home, currentRoute == LyraRoute.HOME.route, palette.accentEnd) {
-                    onNavigate(LyraRoute.HOME); onClose()
-                }
-                SectionHeader("KAAM-KAAJ")
-                if (FeatureFlags.ENABLE_CODING_ASSISTANT) {
-                    DrawerNavRow("Website / Coding", Icons.Outlined.Code, currentRoute == LyraRoute.CODING.route, palette.accentMint) {
-                        onNavigate(LyraRoute.CODING); onClose()
-                    }
-                }
-                if (FeatureFlags.ENABLE_BROWSER) {
-                    DrawerNavRow("Browser", Icons.Outlined.Language, currentRoute == LyraRoute.BROWSER.route, palette.accentStart) {
-                        onNavigate(LyraRoute.BROWSER); onClose()
-                    }
-                }
-                if (FeatureFlags.ENABLE_JOURNAL) {
-                    DrawerNavRow("Journal", Icons.Outlined.Book, currentRoute == LyraRoute.JOURNAL.route, palette.yellowBadge) {
-                        onNavigate(LyraRoute.JOURNAL); onClose()
-                    }
-                }
-                if (FeatureFlags.ENABLE_TERMUX) {
-                    DrawerNavRow("Terminal", Icons.Outlined.Terminal, currentRoute == LyraRoute.TERMINAL.route, palette.accentMint) {
-                        onNavigate(LyraRoute.TERMINAL); onClose()
-                    }
-                }
-                SectionHeader("ASSISTANT")
-                if (FeatureFlags.ENABLE_LIVE_VOICE) {
-                    DrawerNavRow("Live Voice", Icons.Outlined.RecordVoiceOver, currentRoute == LyraRoute.CALLING.route, palette.accentPink) {
-                        onNavigate(LyraRoute.CALLING); onClose()
-                    }
-                }
-                if (FeatureFlags.ENABLE_NOTIFICATIONS_SCREEN) {
-                    DrawerNavRow("Notifications", Icons.Outlined.Notifications, currentRoute == LyraRoute.NOTIFICATIONS.route, palette.accentOrange) {
-                        onNavigate(LyraRoute.NOTIFICATIONS); onClose()
-                    }
-                }
-                DrawerNavRow("Chat", Icons.Outlined.ChatBubbleOutline, currentRoute == LyraRoute.CHAT.route, palette.accentPink) {
-                    onNavigate(LyraRoute.CHAT); onClose()
-                }
-                DrawerNavRow("Yaadein", Icons.Outlined.Psychology, currentRoute == LyraRoute.YAADEIN.route, palette.accentPurple) {
-                    onNavigate(LyraRoute.YAADEIN); onClose()
-                }
-                if (FeatureFlags.ENABLE_TOUCH_GUARD) {
-                    DrawerNavRow("Touch Guard", Icons.Outlined.Shield, currentRoute == LyraRoute.TOUCH_GUARD.route, palette.error) {
-                        onNavigate(LyraRoute.TOUCH_GUARD); onClose()
-                    }
-                }
-                if (FeatureFlags.ENABLE_AGENTIC_MODE) {
-                    DrawerNavRow("Agentic Mode", Icons.Outlined.AutoMode, currentRoute == LyraRoute.AGENTIC_MODE.route, palette.accentPurple) {
-                        onNavigate(LyraRoute.AGENTIC_MODE); onClose()
-                    }
-                }
-                if (FeatureFlags.ENABLE_REALISTIC_TYPING) {
-                    DrawerNavRow("Typing", Icons.Outlined.Keyboard, currentRoute == LyraRoute.TYPING_SETTINGS.route, palette.accentOrange) {
-                        onNavigate(LyraRoute.TYPING_SETTINGS); onClose()
-                    }
-                }
-                if (FeatureFlags.ENABLE_ACCESSIBILITY) {
-                    DrawerNavRow("Accessibility", Icons.Outlined.AccessibilityNew, currentRoute == LyraRoute.ACCESSIBILITY_SETUP.route, palette.cyanGlow) {
-                        onNavigate(LyraRoute.ACCESSIBILITY_SETUP); onClose()
-                    }
-                }
-                DrawerNavRow("Voice engine", Icons.Outlined.RecordVoiceOver, currentRoute == LyraRoute.VOICE_ENGINE.route, palette.yellowBadge) {
-                    onNavigate(LyraRoute.VOICE_ENGINE); onClose()
-                }
-                DrawerNavRow("Settings", Icons.Outlined.Settings, currentRoute == LyraRoute.SETTINGS.route, palette.accentStart) {
-                    onNavigate(LyraRoute.SETTINGS); onClose()
                 }
             }
         }
 
+        Spacer(modifier = Modifier.height(8.dp))
         HorizontalDivider(color = palette.outline.copy(alpha = 0.4f))
-        Spacer(modifier = Modifier.height(10.dp))
-        Text("LYRA AI v${FeatureFlags.APP_VERSION_NAME}", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold), color = palette.cyanGlow)
+        Spacer(modifier = Modifier.height(6.dp))
+
+        DrawerNavRow(
+            title = "Settings",
+            icon = Icons.Outlined.Settings,
+            selected = currentRoute == LyraRoute.SETTINGS.route || currentRoute?.startsWith("settings_") == true,
+            accentColor = palette.accentEnd
+        ) {
+            onNavigate(LyraRoute.SETTINGS)
+            onClose()
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "LYRA AI v${FeatureFlags.APP_VERSION_NAME}",
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = palette.cyanGlow,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp)
+        )
     }
 
     val target = renameTarget

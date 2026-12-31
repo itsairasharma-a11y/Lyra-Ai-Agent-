@@ -1,11 +1,6 @@
 package com.lyra.ai.ui.screens.settings
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -18,90 +13,79 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.outlined.AccessibilityNew
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.AutoMode
-import androidx.compose.material.icons.outlined.CloudDownload
-import androidx.compose.material.icons.outlined.CloudUpload
+import androidx.compose.material.icons.outlined.Book
+import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Menu
+import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PersonOutline
+import androidx.compose.material.icons.outlined.PhoneInTalk
 import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Replay
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.TouchApp
-import androidx.compose.material.icons.outlined.Translate
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lyra.ai.core.config.FeatureFlags
-import com.lyra.ai.core.data.LyraLanguage
-import com.lyra.ai.core.data.ScreenBackend
 import com.lyra.ai.core.tools.ToolCategory
 import com.lyra.ai.ui.components.IconTile
 import com.lyra.ai.ui.components.LyraTopBar
 import com.lyra.ai.ui.components.NeumorphicCard
-import com.lyra.ai.ui.components.ThemeCustomizationStudio
 import com.lyra.ai.ui.components.SectionHeader
-import com.lyra.ai.ui.components.ToggleRow
 import com.lyra.ai.ui.theme.LyraThemeTokens
-import com.lyra.ai.ui.theme.ThemeMode
 
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
     onOpenMenu: () -> Unit,
+    onOpenPersonal: () -> Unit,
+    onOpenAssistant: () -> Unit,
     onOpenVoiceEngine: () -> Unit,
-    onOpenActionLog: () -> Unit,
-    onOpenTerminal: () -> Unit,
-    onOpenTouchGuard: () -> Unit,
+    onOpenLiveVoice: () -> Unit,
     onOpenTyping: () -> Unit,
     onOpenAgenticMode: () -> Unit,
-    onOpenAccessibilitySetup: () -> Unit,
+    onOpenCoding: () -> Unit,
+    onOpenBrowser: () -> Unit,
+    onOpenJournal: () -> Unit,
+    onOpenTerminal: () -> Unit,
+    onOpenNotifications: () -> Unit,
+    onOpenSkills: () -> Unit,
+    onOpenTouchGuard: () -> Unit,
+    onOpenDataBackup: () -> Unit,
+    onOpenActionLog: () -> Unit,
+    onOpenAdvanced: () -> Unit,
+    onOpenAppearance: () -> Unit,
+    onOpenUpdates: () -> Unit,
     onReopenOnboarding: () -> Unit,
-    appUpdatesSection: (@Composable () -> Unit)? = null
+    hasUpdatesSection: Boolean = false
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val palette = LyraThemeTokens.palette
-    val context = LocalContext.current
-
-    var showNameDialog by remember { mutableStateOf(false) }
-    var showPersonaDialog by remember { mutableStateOf(false) }
-
-    val exportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/json")
-    ) { uri -> if (uri != null) viewModel.exportBackup(context, uri) }
-
-    val importLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri -> if (uri != null) viewModel.importBackup(context, uri) }
+    val totalToggleableTools = ToolCategory.entries.count { it.canDisable }
+    val enabledToolsCount = ToolCategory.entries.count {
+        it.canDisable && state.prefs.enabledToolCategories.contains(it.name)
+    }
 
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -123,7 +107,7 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             if (state.statusMessage != null) {
-                item {
+                item(key = "settings_status") {
                     NeumorphicCard(
                         cornerRadius = 16.dp,
                         contentPadding = 12.dp,
@@ -139,71 +123,52 @@ fun SettingsScreen(
                 }
             }
 
-            item { SectionHeader("ACCOUNT") }
+            item { SectionHeader("ACCOUNT & PERSONAL") }
             item {
                 SettingsRowCard(
-                    title = "Personal",
+                    title = "Personal & Profile",
                     subtitle = state.prefs.userName.ifBlank { "Apna naam set karo" } +
-                        (if (state.prefs.preferredMusicApp.isNotBlank()) " · Music: ${state.prefs.preferredMusicApp}" else "") +
                         if (state.maskedKey != null) " · Key ${state.maskedKey}" else " · Key missing",
                     icon = Icons.Outlined.PersonOutline,
                     testTag = "settings_personal_row",
-                    onClick = { showNameDialog = true }
+                    onClick = onOpenPersonal
+                )
+            }
+            item {
+                SettingsRowCard(
+                    title = "Persona & Language",
+                    subtitle = "${state.prefs.language.label} · Tone aur reply style",
+                    icon = Icons.Outlined.AutoAwesome,
+                    testTag = "settings_assistant_row",
+                    onClick = onOpenAssistant
                 )
             }
 
-            item { SectionHeader("ASSISTANT") }
+            item { SectionHeader("AI & VOICE") }
             item {
                 SettingsRowCard(
-                    title = "LYRA persona",
-                    subtitle = "Tone aur behavior customize karo",
-                    icon = Icons.Outlined.AutoAwesome,
-                    onClick = { showPersonaDialog = true }
-                )
-            }
-            item {
-                NeumorphicCard(modifier = Modifier.fillMaxWidth(), contentPadding = 14.dp) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconTile(icon = Icons.Outlined.Translate, selected = false)
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column {
-                                Text("Language", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-                                Text("Text aur live voice dono ki language", style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
-                            }
-                        }
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            LyraLanguage.entries.forEach { lang ->
-                                val selected = state.prefs.language == lang
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(if (selected) palette.accentStart else palette.iconTile)
-                                        .clickable { viewModel.setLanguage(lang) },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(lang.label, color = if (selected) Color.White else palette.textPrimary, style = MaterialTheme.typography.labelLarge)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            item {
-                SettingsRowCard(
-                    title = "Voice engine",
+                    title = "Voice Engine & API Keys",
                     subtitle = "${state.prefs.activeProvider.label} · Live: ${state.prefs.liveVoiceModelId.removePrefix("gemini-")}",
                     icon = Icons.Outlined.RecordVoiceOver,
                     testTag = "settings_voice_engine_row",
                     onClick = onOpenVoiceEngine
                 )
             }
+            if (FeatureFlags.ENABLE_LIVE_VOICE) {
+                item {
+                    SettingsRowCard(
+                        title = "Live Voice",
+                        subtitle = "Real-time voice call mode aur voice controls",
+                        icon = Icons.Outlined.PhoneInTalk,
+                        testTag = "settings_live_voice_row",
+                        onClick = onOpenLiveVoice
+                    )
+                }
+            }
             if (FeatureFlags.ENABLE_REALISTIC_TYPING) {
                 item {
                     SettingsRowCard(
-                        title = "Typing",
+                        title = "Typing Settings",
                         subtitle = if (state.prefs.realisticTypingEnabled) {
                             "Realistic ON · ${state.prefs.typingSpeed.label}"
                         } else {
@@ -219,7 +184,7 @@ fun SettingsScreen(
                 item {
                     SettingsRowCard(
                         title = "Agentic Mode",
-                        subtitle = "Multi-app tasks, SafetyGate har step par & STOP overlay",
+                        subtitle = "Multi-app tasks, SafetyGate & STOP overlay",
                         icon = Icons.Outlined.AutoMode,
                         testTag = "settings_agentic_row",
                         onClick = onOpenAgenticMode
@@ -227,182 +192,142 @@ fun SettingsScreen(
                 }
             }
 
-            // Skills / Tool category toggles
-            item { SectionHeader("SKILLS (LOCAL TOOL CATEGORIES)") }
-            ToolCategory.entries.filter { it.canDisable }.forEach { cat ->
-                item(key = "cat_${cat.name}") {
-                    val enabled = state.prefs.enabledToolCategories.contains(cat.name)
-                    val subtitle = when (cat) {
-                        ToolCategory.SYSTEM -> "Device status, alarms, open apps"
-                        ToolCategory.COMMUNICATION -> "Contacts search, SMS draft, call"
-                        ToolCategory.MEMORY -> "remember_fact, forget_fact, list_memories"
-                        ToolCategory.TERMUX -> "Run commands via Termux bridge"
-                        else -> "Always on"
-                    }
-                    ToggleRow(
-                        title = cat.label,
-                        subtitle = subtitle,
-                        checked = enabled,
-                        onCheckedChange = { viewModel.setToolCategoryEnabled(cat.name, it) },
-                        icon = Icons.Outlined.Extension,
-                        testTag = "tool_cat_toggle_${cat.name.lowercase()}"
+            item { SectionHeader("TOOLS & WORKSPACE") }
+            if (FeatureFlags.ENABLE_CODING_ASSISTANT) {
+                item {
+                    SettingsRowCard(
+                        title = "Website / Coding",
+                        subtitle = "Code workspace, website builder & preview",
+                        icon = Icons.Outlined.Code,
+                        testTag = "settings_coding_row",
+                        onClick = onOpenCoding
                     )
                 }
             }
-
-            item { SectionHeader("YAADEIN AUR DATA") }
-            item {
-                SettingsRowCard(
-                    title = "Export backup",
-                    subtitle = "Chats aur Yaadein JSON file me save karo",
-                    icon = Icons.Outlined.CloudUpload,
-                    testTag = "settings_export_backup",
-                    onClick = { exportLauncher.launch("lyra-backup.json") }
-                )
+            if (FeatureFlags.ENABLE_BROWSER) {
+                item {
+                    SettingsRowCard(
+                        title = "Browser",
+                        subtitle = "In-app web browser & pages",
+                        icon = Icons.Outlined.Language,
+                        testTag = "settings_browser_row",
+                        onClick = onOpenBrowser
+                    )
+                }
+            }
+            if (FeatureFlags.ENABLE_JOURNAL) {
+                item {
+                    SettingsRowCard(
+                        title = "Journal",
+                        subtitle = "Daily notes, thoughts aur personal diary",
+                        icon = Icons.Outlined.Book,
+                        testTag = "settings_journal_row",
+                        onClick = onOpenJournal
+                    )
+                }
+            }
+            if (FeatureFlags.ENABLE_TERMUX) {
+                item {
+                    SettingsRowCard(
+                        title = "Terminal (Termux)",
+                        subtitle = "RUN_COMMAND setup, fix cards aur self-test",
+                        icon = Icons.Outlined.Terminal,
+                        testTag = "settings_terminal",
+                        onClick = onOpenTerminal
+                    )
+                }
+            }
+            if (FeatureFlags.ENABLE_NOTIFICATIONS_SCREEN) {
+                item {
+                    SettingsRowCard(
+                        title = "Notifications",
+                        subtitle = "Reminders aur smart alert controls",
+                        icon = Icons.Outlined.Notifications,
+                        testTag = "settings_notifications_row",
+                        onClick = onOpenNotifications
+                    )
+                }
             }
             item {
                 SettingsRowCard(
-                    title = "Import backup",
-                    subtitle = "Pehle export ki hui JSON file restore karo",
-                    icon = Icons.Outlined.CloudDownload,
-                    testTag = "settings_import_backup",
-                    onClick = { importLauncher.launch(arrayOf("application/json")) }
+                    title = "Skills & Tool Categories",
+                    subtitle = "$enabledToolsCount / $totalToggleableTools local tool categories enabled",
+                    icon = Icons.Outlined.Extension,
+                    testTag = "settings_skills_row",
+                    onClick = onOpenSkills
                 )
             }
 
+            item { SectionHeader("PRIVACY & DATA") }
             if (FeatureFlags.ENABLE_TOUCH_GUARD) {
-                item { SectionHeader("PRIVACY") }
                 item {
                     SettingsRowCard(
                         title = "Touch Guard",
-                        subtitle = if (state.prefs.touchGuardArmed) "Armed · Tum paas na ho tab nazar rakhta hai" else "Tum paas na ho tab phone pe nazar rakhta hai",
+                        subtitle = if (state.prefs.touchGuardArmed) {
+                            "Armed · Tum paas na ho tab nazar rakhta hai"
+                        } else {
+                            "Tum paas na ho tab phone pe nazar rakhta hai"
+                        },
                         icon = Icons.Outlined.Shield,
                         testTag = "settings_touch_guard",
                         onClick = onOpenTouchGuard
                     )
                 }
             }
-
-            if (FeatureFlags.ENABLE_ACCESSIBILITY) {
-                item { SectionHeader("ADVANCED") }
-                item {
-                    NeumorphicCard(modifier = Modifier.fillMaxWidth(), contentPadding = 14.dp) {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconTile(icon = Icons.Outlined.TouchApp, selected = false)
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Column {
-                                    Text("Screen control backend", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-                                    Text("Shizuku fallback jab Accessibility off ho", style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
-                                }
-                            }
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                ScreenBackend.entries.forEach { backend ->
-                                    val selected = state.prefs.screenBackend == backend
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(48.dp)
-                                            .testTag("screen_backend_${backend.name.lowercase()}")
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .background(if (selected) palette.accentStart else palette.iconTile)
-                                            .clickable { viewModel.setScreenBackend(backend) },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        val shortLabel = when (backend) {
-                                            ScreenBackend.AUTO -> "Auto"
-                                            ScreenBackend.ACCESSIBILITY -> "Accessibility"
-                                            ScreenBackend.SHIZUKU -> "Shizuku"
-                                        }
-                                        Text(
-                                            text = shortLabel,
-                                            color = if (selected) Color.White else palette.textPrimary,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            maxLines = 1,
-                                            textAlign = TextAlign.Center
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                item {
-                    SettingsRowCard(
-                        title = "Accessibility Setup",
-                        subtitle = "Screen reading, touch control aur Android 13+ restricted settings help",
-                        icon = Icons.Outlined.AccessibilityNew,
-                        testTag = "settings_accessibility_row",
-                        onClick = onOpenAccessibilitySetup
-                    )
-                }
-                if (FeatureFlags.ENABLE_CODING_ASSISTANT) {
-                    item {
-                        ToggleRow(
-                            title = "Trust workspace commands",
-                            subtitle = "~/lyra-workspace/ ke andar read-only aur allowlisted commands auto-approve hongi. Blocked commands hamesha refused rahengi.",
-                            checked = state.prefs.trustWorkspaceCommands,
-                            onCheckedChange = viewModel::setTrustWorkspaceCommands,
-                            icon = Icons.Outlined.Code,
-                            testTag = "trust_workspace_commands_toggle"
-                        )
-                    }
-                }
-                if (FeatureFlags.ENABLE_SHIZUKU) {
-                    item {
-                        ToggleRow(
-                            title = "Free-form Shizuku shell",
-                            subtitle = "Default OFF. ON hone par har command approval aur Action Log se guzregi; rm, pm uninstall/clear, reboot aur settings put global blocked rahenge.",
-                            checked = state.prefs.shizukuFreeFormShell,
-                            onCheckedChange = viewModel::setShizukuFreeFormShell,
-                            icon = Icons.Outlined.Terminal,
-                            testTag = "shizuku_free_form_toggle"
-                        )
-                    }
-                }
-            }
-
-            item { SectionHeader("SYSTEM") }
-            if (appUpdatesSection != null) {
-                item { appUpdatesSection() }
-            }
-            item { SectionHeader("APPEARANCE & CUSTOMIZE") }
             item {
-                ThemeCustomizationStudio(
-                    themeMode = state.prefs.themeMode,
-                    accentTheme = state.prefs.accentTheme,
-                    backgroundStyle = state.prefs.backgroundStyle,
-                    cornerStyle = state.prefs.cardCornerStyle,
-                    vividGlowEnabled = state.prefs.vividGlowEnabled,
-                    onThemeModeChange = viewModel::setThemeMode,
-                    onAccentThemeChange = viewModel::setAccentTheme,
-                    onBackgroundStyleChange = viewModel::setBackgroundStyle,
-                    onCornerStyleChange = viewModel::setCardCornerStyle,
-                    onVividGlowChange = viewModel::setVividGlowEnabled,
-                    onResetDefaults = viewModel::resetAppearance
+                SettingsRowCard(
+                    title = "Backup & Data",
+                    subtitle = "Chats, branches aur Yaadein export ya import karo",
+                    icon = Icons.Outlined.CloudSync,
+                    testTag = "settings_data_backup_row",
+                    onClick = onOpenDataBackup
                 )
             }
             item {
                 SettingsRowCard(
-                    title = "Action log",
+                    title = "Action Log",
                     subtitle = "Approved, auto aur cancelled phone actions dekho",
                     icon = Icons.Outlined.History,
                     testTag = "settings_action_log",
                     onClick = onOpenActionLog
                 )
             }
-            item {
-                SettingsRowCard(
-                    title = "Terminal (Termux)",
-                    subtitle = "RUN_COMMAND setup, fix cards aur self-test",
-                    icon = Icons.Outlined.Terminal,
-                    testTag = "settings_terminal",
-                    onClick = onOpenTerminal
-                )
+
+            item { SectionHeader("ADVANCED & SYSTEM") }
+            if (FeatureFlags.ENABLE_ACCESSIBILITY || FeatureFlags.ENABLE_CODING_ASSISTANT || FeatureFlags.ENABLE_SHIZUKU) {
+                item {
+                    SettingsRowCard(
+                        title = "Screen & Shell",
+                        subtitle = "Accessibility setup, Shizuku backend & command safety",
+                        icon = Icons.Outlined.TouchApp,
+                        testTag = "settings_advanced_row",
+                        onClick = onOpenAdvanced
+                    )
+                }
             }
             item {
                 SettingsRowCard(
-                    title = "Reopen setup wizard",
+                    title = "Appearance & Theme",
+                    subtitle = "${state.prefs.themeMode.label} · ${state.prefs.accentTheme.label}",
+                    icon = Icons.Outlined.Palette,
+                    testTag = "settings_appearance_row",
+                    onClick = onOpenAppearance
+                )
+            }
+            if (hasUpdatesSection) {
+                item {
+                    SettingsRowCard(
+                        title = "App Updates",
+                        subtitle = "Version v${FeatureFlags.APP_VERSION_NAME} · Check & install updates",
+                        icon = Icons.Outlined.SystemUpdate,
+                        testTag = "settings_updates_row",
+                        onClick = onOpenUpdates
+                    )
+                }
+            }
+            item {
+                SettingsRowCard(
+                    title = "Setup Wizard",
                     subtitle = "Onboarding pages 1-6 (Shizuku, Special access, Termux)",
                     icon = Icons.Outlined.Replay,
                     testTag = "settings_reopen_wizard",
@@ -422,67 +347,10 @@ fun SettingsScreen(
             }
         }
     }
-
-    if (showNameDialog) {
-        var nameInput by remember(state.prefs.userName) { mutableStateOf(state.prefs.userName) }
-        var musicAppInput by remember(state.prefs.preferredMusicApp) { mutableStateOf(state.prefs.preferredMusicApp) }
-        AlertDialog(
-            onDismissRequest = { showNameDialog = false },
-            containerColor = palette.cardSurface,
-            title = { Text("Personal settings", color = palette.textPrimary) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = nameInput,
-                        onValueChange = { nameInput = it },
-                        label = { Text("Naam") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().testTag("settings_name_input")
-                    )
-                    OutlinedTextField(
-                        value = musicAppInput,
-                        onValueChange = { musicAppInput = it },
-                        label = { Text("Preferred music app package (optional)") },
-                        placeholder = { Text("e.g. com.spotify.music") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().testTag("settings_music_app_input")
-                    )
-                }
-            },
-            dismissButton = { TextButton(onClick = { showNameDialog = false }) { Text("Cancel", color = palette.textSecondary) } },
-            confirmButton = {
-                TextButton(onClick = {
-                    viewModel.setUserName(nameInput)
-                    viewModel.setPreferredMusicApp(musicAppInput)
-                    showNameDialog = false
-                }) {
-                    Text("Save", color = palette.accentEnd, fontWeight = FontWeight.Bold)
-                }
-            }
-        )
-    }
-
-    if (showPersonaDialog) {
-        var personaInput by remember { mutableStateOf(state.prefs.persona) }
-        AlertDialog(
-            onDismissRequest = { showPersonaDialog = false },
-            containerColor = palette.cardSurface,
-            title = { Text("LYRA Persona", color = palette.textPrimary) },
-            text = {
-                OutlinedTextField(value = personaInput, onValueChange = { personaInput = it }, minLines = 3, maxLines = 6, modifier = Modifier.fillMaxWidth())
-            },
-            dismissButton = { TextButton(onClick = { showPersonaDialog = false }) { Text("Cancel", color = palette.textSecondary) } },
-            confirmButton = {
-                TextButton(onClick = { viewModel.setPersona(personaInput); showPersonaDialog = false }) {
-                    Text("Save", color = palette.accentEnd, fontWeight = FontWeight.Bold)
-                }
-            }
-        )
-    }
 }
 
 @Composable
-private fun SettingsRowCard(
+internal fun SettingsRowCard(
     title: String,
     subtitle: String,
     icon: ImageVector,
@@ -502,7 +370,12 @@ private fun SettingsRowCard(
                 Text(title, style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
                 Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
             }
-            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = palette.textSecondary, modifier = Modifier.size(22.dp))
+            Icon(
+                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = palette.textSecondary,
+                modifier = Modifier.size(22.dp)
+            )
         }
     }
 }
