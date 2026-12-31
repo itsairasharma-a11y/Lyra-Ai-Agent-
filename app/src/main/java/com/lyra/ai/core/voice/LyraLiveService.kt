@@ -59,9 +59,9 @@ data class LiveServiceSnapshot(
 )
 
 /**
- * Foreground microphone service keeping LYRA Live Voice running over other apps.
- * - Wires affectiveVoice (with safe fallback on 1007 rejection), speakingSpeed, manualMicMode, and wakePhrases.
- * - Runs low-power wake-word-only AudioRecord capture during sleep when Sherpa-ONNX is ready.
+ * Foreground microphone service keeping LYRA's Unified Gemini Live Brain running over other apps.
+ * - Zero Sherpa/ONNX overhead: instant pre-warmed Gemini Live connect + fast 20ms audio chunks.
+ * - Shares ONE brain (`LyraUnifiedBrain`) with Text Chat (same prompt, session, memory, and tools).
  * - Supports Push-to-Talk (`ACTION_PTT_START` / `ACTION_PTT_END`) for `PauseAfterSpeak.OFF`.
  * - Handles `START_STICKY` null-intent safely on Android 8–15, screen-off overlay pause,
  *   and `NetworkCallback` auto-reconnect with session resumption + bounded exponential backoff.
@@ -141,14 +141,6 @@ class LyraLiveService : Service() {
         registerNetworkCallback()
 
         val app = (application as LyraApplication).container
-        app.wakeWordEngine.setListener { phrase, _ ->
-            if (_snapshot.value.state == LiveVoiceState.SLEEPING) {
-                serviceScope.launch {
-                    updateSnapshot { it.copy(statusDetail = "Woke by '$phrase' — reconnecting...") }
-                    startLiveSession(replayPreRoll = true, useAffectiveField = true)
-                }
-            }
-        }
 
         serviceScope.launch {
             audioManager.routeStatus.collect { route ->
@@ -185,8 +177,8 @@ class LyraLiveService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            VoiceDiagnosticsLog.warn("Service", "Restarted with null intent — entering safe sleep state")
-            enterSleepMode("Service recovered — Tap Wake ya 'Hey LYRA'.")
+            VoiceDiagnosticsLog.warn("Service", "Restarted with null intent — entering safe standby state")
+            enterSleepMode("Standby — zero battery & API cost. Tap Wake to talk.")
             return START_STICKY
         }
 
@@ -255,7 +247,7 @@ class LyraLiveService : Service() {
                 }
             }
             ACTION_SLEEP -> {
-                enterSleepMode("Sleeping — zero API cost. Tap Wake ya 'Hey LYRA'.")
+                enterSleepMode("Standby — zero API cost. Tap Wake to speak instantly.")
             }
             ACTION_STOP -> {
                 stopEverything()
@@ -299,8 +291,6 @@ class LyraLiveService : Service() {
         }
 
         val prefs = app.prefsRepo.getSnapshot()
-        app.wakeWordEngine.setSensitivity(prefs.wakeWordSensitivity)
-        app.wakeWordEngine.setKeywords(prefs.wakePhrases)
         lastManualMode = prefs.manualMicMode || prefs.pauseAfterSpeak == PauseAfterSpeak.OFF
         intentionalSleepOrStop = false
         pttTalking = false
@@ -349,49 +339,32 @@ class LyraLiveService : Service() {
             )
         }
 
-        val activeSessionId = app.chatRepo.getOrCreateActiveSession()
-        val activeProject = app.codingAssistant.state.value.activeProject
-        val memoryCtx = app.unifiedMemory.buildUnifiedContext(
+        val activeSessionId = app.unifiedBrain.ensureActiveSessionId()
+        val sysPrompt = app.unifiedBrain.buildSystemPrompt(
+            prefs = prefs,
             query = app.codingAssistant.state.value.goal,
-            activeProject = activeProject,
-            activeSessionId = activeSessionId
+            sessionId = activeSessionId,
+            forVoice = true
         )
-        val liveDevCtx = app.codingAssistant.buildLiveContextForChat()
-        val speedNote = when {
-            prefs.speakingSpeed <= 0.85f -> "Speak at a slightly slower, relaxed pace."
-            prefs.speakingSpeed >= 1.2f -> "Speak briskly and energetically at a slightly faster pace."
-            else -> ""
-        }
-        val sysPrompt = buildString {
-            appendLine(prefs.persona)
-            appendLine(prefs.language.instruction)
-            appendLine(prefs.voicePreset.stylePrompt)
-            appendLine(prefs.voiceStyle.prompt)
-            if (speedNote.isNotBlank()) appendLine(speedNote)
-            if (prefs.userName.isNotBlank()) appendLine("User's name: ${prefs.userName}.")
-            appendLine("Use dispatch_tasks for phone/Termux actions, get_task_status for progress, stop_all_tasks to cancel, and go_to_sleep when user says bye/sleep.")
-            appendLine("You share one unified session with Text Chat. Never re-ask for context already listed below.")
-            if (liveDevCtx.isNotBlank()) appendLine(liveDevCtx)
-            if (memoryCtx.isNotBlank()) appendLine(memoryCtx)
-        }.trim()
 
         val toolHandler = object : LiveToolHandler {
-            override fun dispatchTasks(goal: String): String {
-                val devRunning = app.codingAssistant.state.value.running
-                app.taskDispatcher.dispatch(goal, cancelExisting = !devRunning)
-                return "Tasks started for: $goal"
-            }
+            override fun dispatchTasks(goal: String): String =
+                app.unifiedBrain.dispatchGoalFromAnyChannel(goal)
 
-            override fun getTaskStatus(): String = app.taskDispatcher.getLiveStatusSummary()
+            override fun getTaskStatus(): String = app.unifiedBrain.getLiveTaskStatus()
 
-            override fun stopAllTasks(): String {
-                app.taskDispatcher.stopAll()
-                return "All running tasks stopped."
+            override fun stopAllTasks(): String = app.unifiedBrain.stopAllTasksFromAnyChannel()
+
+            override fun rememberFact(fact: String): String {
+                val clean = fact.trim()
+                if (clean.length < 3) return "Fact too short."
+                serviceScope.launch { app.unifiedBrain.rememberFactFromAnyChannel(clean) }
+                return "Saved to unified memory: $clean"
             }
 
             override fun goToSleep(): String {
-                serviceScope.launch { enterSleepMode("Sleeping — Hey LYRA ya Wake tap karo.") }
-                return "Going to sleep now."
+                serviceScope.launch { enterSleepMode("Standby — Tap Wake ya Live mic dabao.") }
+                return "Going to standby now."
             }
         }
 
@@ -400,10 +373,8 @@ class LyraLiveService : Service() {
                 reconnectAttempts.set(0)
                 val startedAudio = audioManager.start(
                     scope = serviceScope,
-                    onMicPcmChunk = { bytes, samples, length, amp, isSpeech ->
-                        if (_snapshot.value.state == LiveVoiceState.SLEEPING) {
-                            if (isSpeech) app.wakeWordEngine.feed(samples, length)
-                        } else if (bytes.isNotEmpty()) {
+                    onMicPcmChunk = { bytes, _, _, amp, isSpeech ->
+                        if (_snapshot.value.state != LiveVoiceState.SLEEPING && bytes.isNotEmpty()) {
                             // Gate uplink during silence in auto-VAD mode or when PTT isn't held
                             val allowSend = if (lastManualMode) pttTalking else isSpeech
                             if (allowSend) {
@@ -432,13 +403,14 @@ class LyraLiveService : Service() {
                     if (preRoll.isNotEmpty()) liveClient.sendPcm16k(preRoll)
                 }
 
-                val modeHint = if (lastManualMode) " · PTT" else ""
+                val modeHint = if (lastManualMode) " · PTT" else " · Unified"
+                app.unifiedBrain.onLiveConnected(modelId, resolution.rttMs)
                 updateSnapshot {
                     it.copy(
                         state = LiveVoiceState.LISTENING,
                         activeModelId = modelId,
                         sessionResumable = liveClient.hasResumptionHandle(),
-                        statusDetail = "Sun rahi hoon ($modelId · ${prefs.voiceName}$modeHint)..."
+                        statusDetail = "Sun rahi hoon ($modelId · ${resolution.rttMs}ms$modeHint)..."
                     )
                 }
                 serviceScope.launch {
@@ -466,19 +438,21 @@ class LyraLiveService : Service() {
                         transcriptBuffer.append(' ')
                     }
                     transcriptBuffer.append(text)
-                    val display = transcriptBuffer.toString().trim().takeLast(240)
+                    val display = transcriptBuffer.toString().trim().takeLast(280)
+                    app.unifiedBrain.updateLiveModelPartial(display)
                     updateSnapshot { it.copy(lastTranscript = display) }
                 }
             }
 
             override fun onUserTranscript(text: String) {
                 synchronized(userTranscriptBuffer) {
-                    if (userTranscriptBuffer.length > 180) userTranscriptBuffer.setLength(0)
+                    if (userTranscriptBuffer.length > 220) userTranscriptBuffer.setLength(0)
                     if (userTranscriptBuffer.isNotEmpty() && !userTranscriptBuffer.endsWith(" ") && !text.startsWith(" ")) {
                         userTranscriptBuffer.append(' ')
                     }
                     userTranscriptBuffer.append(text)
-                    val display = userTranscriptBuffer.toString().trim().takeLast(180)
+                    val display = userTranscriptBuffer.toString().trim().takeLast(220)
+                    app.unifiedBrain.updateLiveUserPartial(display)
                     updateSnapshot { it.copy(lastUserTranscript = display) }
                 }
             }
@@ -510,14 +484,10 @@ class LyraLiveService : Service() {
                 }
                 if (userSpoken.isNotEmpty() || modelSpoken.isNotEmpty()) {
                     serviceScope.launch {
-                        val sid = app.chatRepo.getOrCreateActiveSession()
-                        if (userSpoken.isNotEmpty()) {
-                            app.chatRepo.addVoiceTurnIfNew(sid, "user", userSpoken)
-                        }
-                        if (modelSpoken.isNotEmpty()) {
-                            app.chatRepo.addVoiceTurnIfNew(sid, "model", modelSpoken)
-                        }
+                        app.unifiedBrain.persistVoiceTurn(userSpoken, modelSpoken)
                     }
+                } else {
+                    app.unifiedBrain.clearLivePartials()
                 }
                 if (_snapshot.value.state == LiveVoiceState.SPEAKING) {
                     updateSnapshot { it.copy(state = LiveVoiceState.LISTENING, amplitude = 0f, statusDetail = "Sun rahi hoon...") }
@@ -618,20 +588,9 @@ class LyraLiveService : Service() {
         liveClient.disconnect("Sleep")
         releaseWakeLock()
         overlayController.remove()
+        audioManager.stop()
         val app = (application as LyraApplication).container
-        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-
-        if (app.wakeWordEngine.isReady && hasMic) {
-            app.wakeWordEngine.startListening()
-            audioManager.startWakeWordOnly(serviceScope) { samples, length, _ ->
-                if (_snapshot.value.state == LiveVoiceState.SLEEPING) {
-                    app.wakeWordEngine.feed(samples, length)
-                }
-            }
-        } else {
-            audioManager.stop()
-        }
+        app.unifiedBrain.onLiveDisconnected()
         updateSnapshot {
             it.copy(
                 isServiceRunning = true,
@@ -659,7 +618,7 @@ class LyraLiveService : Service() {
         releaseWakeLock()
         overlayController.remove()
         val app = (application as LyraApplication).container
-        app.wakeWordEngine.stopListening()
+        app.unifiedBrain.onLiveDisconnected()
         _snapshot.value = LiveServiceSnapshot(
             isServiceRunning = false,
             state = LiveVoiceState.IDLE,
@@ -843,6 +802,22 @@ class LyraLiveService : Service() {
 
         private val _snapshot = MutableStateFlow(LiveServiceSnapshot())
         val snapshot: StateFlow<LiveServiceSnapshot> = _snapshot.asStateFlow()
+
+        fun isLiveConnected(): Boolean {
+            val st = _snapshot.value.state
+            return activeLiveClient != null &&
+                st in setOf(LiveVoiceState.LISTENING, LiveVoiceState.THINKING, LiveVoiceState.SPEAKING)
+        }
+
+        fun sendTextTurn(text: String): Boolean {
+            if (!isLiveConnected()) return false
+            return activeLiveClient?.sendTextTurn(text) == true
+        }
+
+        fun syncBackgroundMessage(role: String, text: String): Boolean {
+            if (!isLiveConnected()) return false
+            return activeLiveClient?.syncBackgroundMessage(role, text) == true
+        }
 
         fun sendLiveFrame(jpegBytes: ByteArray): Boolean {
             val client = activeLiveClient ?: return false

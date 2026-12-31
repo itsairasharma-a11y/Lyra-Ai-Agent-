@@ -19,9 +19,10 @@ object FeatureFlags {
     const val ENABLE_SHIZUKU = true
     const val ENABLE_OPENAI_COMPAT_PROVIDERS = true
 
-    // Phase 2 — Enabled
+    // Phase 2 — Enabled (Sherpa removed; replaced by instant pre-warmed Gemini Live + Unified Brain)
     const val ENABLE_LIVE_VOICE = true
-    const val ENABLE_WAKE_WORD = true
+    const val ENABLE_UNIFIED_FAST_LIVE = true
+    const val ENABLE_WAKE_WORD = false
     const val ENABLE_RAINBOW_OVERLAY = true
 
     // Phase 3 — Enabled

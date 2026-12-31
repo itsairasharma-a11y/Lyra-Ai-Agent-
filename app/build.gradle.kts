@@ -141,8 +141,6 @@ dependencies {
   implementation(libs.okhttp)
   implementation(libs.shizuku.api)
   implementation(libs.shizuku.provider)
-  // Optional Sherpa-ONNX Android AAR downloaded into app/libs/ by GitHub Actions CI
-  implementation(fileTree("libs") { include("*.aar") })
   // implementation(libs.play.services.location)
   implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

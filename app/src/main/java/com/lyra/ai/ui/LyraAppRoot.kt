@@ -129,7 +129,8 @@ fun LyraAppRoot(container: AppContainer) {
                             container.devJobManager,
                             container.termuxBridge,
                             container.shizukuBridge,
-                            container.unifiedMemory
+                            container.unifiedMemory,
+                            container.unifiedBrain
                         ) as T
                     modelClass.isAssignableFrom(YaadeinViewModel::class.java) ->
                         YaadeinViewModel(
@@ -146,7 +147,7 @@ fun LyraAppRoot(container: AppContainer) {
                             container.apiKeyStore,
                             container.chatRepo,
                             container.llmRouter,
-                            container.wakeWordEngine
+                            container.unifiedBrain
                         ) as T
                     modelClass.isAssignableFrom(TerminalViewModel::class.java) ->
                         TerminalViewModel(container.termuxBridge, container.database.lyraDao(), container.safetyGate) as T

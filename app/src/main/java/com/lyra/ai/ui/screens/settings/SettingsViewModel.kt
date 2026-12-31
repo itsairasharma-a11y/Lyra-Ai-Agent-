@@ -16,10 +16,11 @@ import com.lyra.ai.core.data.VoiceStylePreset
 import com.lyra.ai.core.llm.LlmModelInfo
 import com.lyra.ai.core.llm.LlmProviderType
 import com.lyra.ai.core.llm.LlmRouter
+import com.lyra.ai.core.brain.BrainChannel
+import com.lyra.ai.core.brain.LyraUnifiedBrain
 import com.lyra.ai.core.security.ApiKeyStore
 import com.lyra.ai.core.voice.GeminiLiveClient
 import com.lyra.ai.core.voice.VoiceDiagnosticsLog
-import com.lyra.ai.core.wakeword.WakeWordEngine
 import com.lyra.ai.ui.theme.ThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,9 +41,9 @@ data class SettingsUiState(
     val availableModels: List<LlmModelInfo> = emptyList(),
     val showModelsDialog: Boolean = false,
     val isLiveModelsDialog: Boolean = false,
-    val wakeWordEngineName: String = "",
-    val wakeWordReady: Boolean = false,
-    val wakeWordStatus: String = "",
+    val unifiedBrainChannel: String = BrainChannel.IDLE.label,
+    val unifiedLiveSynced: Boolean = false,
+    val lastLiveRttMs: Long = 0L,
     val liveWsTestOk: Boolean? = null,
     val liveWsStatus: String? = null,
     val isTestingLiveWs: Boolean = false
@@ -53,7 +54,7 @@ class SettingsViewModel(
     private val apiKeyStore: ApiKeyStore,
     private val chatRepo: ChatRepository,
     private val llmRouter: LlmRouter,
-    private val wakeWordEngine: WakeWordEngine
+    private val unifiedBrain: LyraUnifiedBrain? = null
 ) : ViewModel() {
 
     private val local = MutableStateFlow(SettingsUiState())
@@ -63,21 +64,19 @@ class SettingsViewModel(
         local,
         apiKeyStore.keyVersion
     ) { prefs, localState, _ ->
+        val bs = unifiedBrain?.state?.value
         localState.copy(
             prefs = prefs,
             maskedKey = apiKeyStore.getMaskedProviderKey(prefs.activeProvider.name),
-            wakeWordEngineName = wakeWordEngine.engineName,
-            wakeWordReady = wakeWordEngine.isReady,
-            wakeWordStatus = wakeWordEngine.statusMessage
+            unifiedBrainChannel = bs?.channel?.label ?: BrainChannel.TEXT.label,
+            unifiedLiveSynced = bs?.liveConnected == true,
+            lastLiveRttMs = bs?.lastConnectRttMs ?: 0L
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = SettingsUiState(
-            maskedKey = apiKeyStore.getMaskedGeminiKey(),
-            wakeWordEngineName = wakeWordEngine.engineName,
-            wakeWordReady = wakeWordEngine.isReady,
-            wakeWordStatus = wakeWordEngine.statusMessage
+            maskedKey = apiKeyStore.getMaskedGeminiKey()
         )
     )
 
@@ -103,34 +102,12 @@ class SettingsViewModel(
     fun setVoiceName(name: String) = viewModelScope.launch { prefsRepo.setVoiceName(name) }
     fun setVoiceStyle(style: VoiceStylePreset) = viewModelScope.launch { prefsRepo.setVoiceStyle(style) }
     fun setPauseAfterSpeak(pause: PauseAfterSpeak) = viewModelScope.launch { prefsRepo.setPauseAfterSpeak(pause) }
-    fun setWakeWordSensitivity(value: Float) = viewModelScope.launch {
-        val clamped = value.coerceIn(0.15f, 0.60f)
-        prefsRepo.setWakeWordSensitivity(clamped)
-        wakeWordEngine.setSensitivity(clamped)
-    }
     fun setSpeakingSpeed(speed: Float) = viewModelScope.launch {
         prefsRepo.setSpeakingSpeed(speed.coerceIn(0.7f, 1.4f))
     }
     fun setManualMicMode(enabled: Boolean) = viewModelScope.launch {
         prefsRepo.setManualMicMode(enabled)
         VoiceDiagnosticsLog.info("Settings", "Manual mic / PTT mode = $enabled")
-    }
-    fun setWakePhrases(phrases: String) = viewModelScope.launch {
-        prefsRepo.setWakePhrases(phrases)
-        wakeWordEngine.setKeywords(phrases)
-        local.update { it.copy(statusMessage = "Wake phrases saved.", keyTestOk = true) }
-    }
-    fun verifyWakeModel() = viewModelScope.launch {
-        wakeWordEngine.refreshStatus()
-        local.update {
-            it.copy(
-                wakeWordReady = wakeWordEngine.isReady,
-                wakeWordStatus = wakeWordEngine.statusMessage,
-                statusMessage = wakeWordEngine.statusMessage,
-                keyTestOk = wakeWordEngine.isReady
-            )
-        }
-        VoiceDiagnosticsLog.info("WakeWord", "Verify: ready=${wakeWordEngine.isReady} | ${wakeWordEngine.statusMessage}")
     }
     fun clearVoiceDiagnostics() {
         VoiceDiagnosticsLog.clear()

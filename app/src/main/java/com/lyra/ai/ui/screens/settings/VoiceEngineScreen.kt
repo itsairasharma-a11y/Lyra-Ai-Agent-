@@ -124,14 +124,8 @@ fun VoiceEngineScreen(
     var apiKeyInput by remember(activeProvider) { mutableStateOf("") }
     var showKey by remember { mutableStateOf(false) }
     var showProviderMenu by remember { mutableStateOf(false) }
-    var sensitivitySlider by remember(state.prefs.wakeWordSensitivity) {
-        mutableFloatStateOf(state.prefs.wakeWordSensitivity)
-    }
     var speedSlider by remember(state.prefs.speakingSpeed) {
         mutableFloatStateOf(state.prefs.speakingSpeed)
-    }
-    var wakePhrasesInput by remember(state.prefs.wakePhrases) {
-        mutableStateOf(state.prefs.wakePhrases)
     }
     var showDiagnostics by remember { mutableStateOf(false) }
 
@@ -216,8 +210,8 @@ fun VoiceEngineScreen(
                         ok = liveSnapshot.isBluetoothActive || liveSnapshot.audioRouteLabel != "Stopped"
                     )
                     StatusBadgeChip(
-                        label = if (state.wakeWordReady) "Wake Ready" else "Wake Missing",
-                        ok = state.wakeWordReady
+                        label = if (state.unifiedLiveSynced) "Unified Brain Synced" else "Unified Brain Ready",
+                        ok = true
                     )
                     StatusBadgeChip(
                         label = when (state.liveWsTestOk) {
@@ -301,8 +295,8 @@ fun VoiceEngineScreen(
                 )
             }
 
-            // Ears Card (Phase 2)
-            item { SectionHeader("EARS & WAKE WORD") }
+            // Fast Live Voice & Unified Brain Card (Sherpa removed)
+            item { SectionHeader("FAST LIVE VOICE & UNIFIED BRAIN") }
             item {
                 NeumorphicCard(modifier = Modifier.fillMaxWidth(), contentPadding = 16.dp) {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -346,65 +340,36 @@ fun VoiceEngineScreen(
                             }
                         }
 
-                        // Wake word status
+                        // Unified Brain & Fast Connect status (replaces Sherpa-ONNX)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(
-                                    (if (state.wakeWordReady) palette.success else palette.yellowBadge).copy(alpha = 0.14f)
-                                )
+                                .background(palette.success.copy(alpha = 0.14f))
                                 .padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                imageVector = if (state.wakeWordReady) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                                imageVector = Icons.Rounded.CheckCircle,
                                 contentDescription = null,
-                                tint = if (state.wakeWordReady) palette.success else palette.yellowBadge,
+                                tint = palette.success,
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "${state.wakeWordEngineName} · ${if (state.wakeWordReady) "Ready" else "Manual mic mode"}",
+                                    text = "Single Brain · ${state.unifiedBrainChannel}",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = palette.textPrimary
                                 )
                                 Text(
-                                    text = state.wakeWordStatus,
+                                    text = buildString {
+                                        append("Sherpa removed — zero ONNX/download bloat. Chat aur Gemini Live ek hi memory, prompt aur tools share karte hain.")
+                                        if (state.lastLiveRttMs > 0L) append(" Last connect: ${state.lastLiveRttMs}ms.")
+                                    },
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = palette.textSecondary
                                 )
-                            }
-                        }
-
-                        // Wake sensitivity slider (0.15 - 0.60)
-                        Column {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("Wake sensitivity", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-                                Text(
-                                    text = ((sensitivitySlider * 100f).roundToInt() / 100f).toString(),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = palette.accentEnd
-                                )
-                            }
-                            Slider(
-                                value = sensitivitySlider,
-                                onValueChange = { sensitivitySlider = it },
-                                onValueChangeFinished = { viewModel.setWakeWordSensitivity(sensitivitySlider) },
-                                valueRange = 0.15f..0.60f,
-                                colors = SliderDefaults.colors(
-                                    thumbColor = palette.accentEnd,
-                                    activeTrackColor = palette.accentStart
-                                ),
-                                modifier = Modifier.testTag("wake_sensitivity_slider")
-                            )
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("0.15 (Kam false trigger)", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
-                                Text("0.60 (Sensitive)", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                             }
                         }
 
@@ -439,29 +404,6 @@ fun VoiceEngineScreen(
                             }
                         }
 
-                        OutlinedTextField(
-                            value = wakePhrasesInput,
-                            onValueChange = { wakePhrasesInput = it },
-                            label = { Text("Wake phrases (comma-separated)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth().testTag("wake_phrases_input")
-                        )
-
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedNeumorphicButton(
-                                text = "Save phrases",
-                                onClick = { viewModel.setWakePhrases(wakePhrasesInput) },
-                                modifier = Modifier.weight(1f),
-                                testTag = "save_wake_phrases_button"
-                            )
-                            OutlinedNeumorphicButton(
-                                text = "Verify Model",
-                                leadingIcon = Icons.Rounded.Refresh,
-                                onClick = viewModel::verifyWakeModel,
-                                modifier = Modifier.weight(1f),
-                                testTag = "verify_wake_model_button"
-                            )
-                        }
                     }
                 }
             }

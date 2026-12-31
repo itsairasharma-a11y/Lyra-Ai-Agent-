@@ -11,6 +11,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -32,6 +33,7 @@ interface LiveToolHandler {
     fun dispatchTasks(goal: String): String
     fun getTaskStatus(): String
     fun stopAllTasks(): String
+    fun rememberFact(fact: String): String = "Memory saved."
     fun goToSleep(): String
 }
 
@@ -182,6 +184,53 @@ class GeminiLiveClient(
         }
         val cleanPref = preferredModelId.trim().removePrefix("models/")
 
+        val preferredVersions = if (lastVerifiedApiVersion == API_V1_ALPHA) {
+            listOf(API_V1_ALPHA, API_V1_BETA)
+        } else {
+            listOf(API_V1_BETA, API_V1_ALPHA)
+        }
+
+        // Fast path: if we already have a verified working model (matching preference or AUTO mode),
+        // probe it directly over WebSocket first and skip the slow REST models.list round-trip.
+        val cached = lastVerifiedModelId
+        if (!cached.isNullOrBlank() &&
+            (cleanPref.isBlank() || cleanPref.equals(AUTO_LIVE_MODEL, ignoreCase = true) || cleanPref.equals(cached, ignoreCase = true))
+        ) {
+            for (apiVersion in preferredVersions) {
+                val fastProbe = probeSingleCandidate(
+                    cleanKey = cleanKey,
+                    modelId = cached,
+                    apiVersion = apiVersion,
+                    voiceName = voiceName,
+                    affectiveVoice = affectiveVoice,
+                    timeoutMs = FAST_PROBE_TIMEOUT_MS
+                )
+                fastProbe.onSuccess { rttMs ->
+                    lastVerifiedApiVersion = apiVersion
+                    VoiceDiagnosticsLog.info("GeminiLive", "Fast cached connect OK: $cached ($apiVersion, ${rttMs}ms)")
+                    return@withContext Result.success(
+                        LiveModelResolution(
+                            modelId = cached,
+                            apiVersion = apiVersion,
+                            rttMs = rttMs,
+                            switchedFromPreferred = cleanPref.isNotBlank() &&
+                                !cleanPref.equals(AUTO_LIVE_MODEL, ignoreCase = true) &&
+                                !cleanPref.equals(cached, ignoreCase = true),
+                            preferredModelId = cleanPref
+                        )
+                    )
+                }.onFailure { err ->
+                    val msg = err.message.orEmpty()
+                    if (msg.contains("API key galat", ignoreCase = true) ||
+                        msg.contains("Internet connection", ignoreCase = true) ||
+                        msg.contains("Quota ya rate limit", ignoreCase = true)
+                    ) {
+                        return@withContext Result.failure(err)
+                    }
+                }
+            }
+        }
+
         val discoveredRes = listLiveModels(cleanKey)
         if (discoveredRes.isFailure) {
             val errMsg = discoveredRes.exceptionOrNull()?.message.orEmpty()
@@ -196,15 +245,10 @@ class GeminiLiveClient(
         val candidates = buildLiveCandidateModels(
             preferredModelId = cleanPref,
             discovered = discovered,
-            cachedWorkingModelId = lastVerifiedModelId
+            cachedWorkingModelId = cached
         ).take(MAX_WS_PROBE_CANDIDATES)
 
         val attemptErrors = mutableListOf<String>()
-        val preferredVersions = if (lastVerifiedApiVersion == API_V1_ALPHA) {
-            listOf(API_V1_ALPHA, API_V1_BETA)
-        } else {
-            listOf(API_V1_BETA, API_V1_ALPHA)
-        }
 
         for (candidate in candidates) {
             for (apiVersion in preferredVersions) {
@@ -824,6 +868,54 @@ class GeminiLiveClient(
         ws.send(payload.toString())
     }
 
+    fun sendTextTurn(text: String): Boolean {
+        val ws = webSocket ?: return false
+        val clean = text.trim()
+        if (!setupComplete.get() || clean.isEmpty()) return false
+        lastActivityMs.set(System.currentTimeMillis())
+        val payload = JSONObject().put(
+            "clientContent",
+            JSONObject()
+                .put(
+                    "turns",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put(
+                                "parts",
+                                JSONArray().put(JSONObject().put("text", clean))
+                            )
+                    )
+                )
+                .put("turnComplete", true)
+        )
+        return runCatching { ws.send(payload.toString()) }.getOrDefault(false)
+    }
+
+    /**
+     * Silently appends a Text Chat message to the active Live session context without triggering speech.
+     */
+    fun syncBackgroundMessage(role: String, text: String): Boolean {
+        val ws = webSocket ?: return false
+        val clean = text.trim()
+        if (!setupComplete.get() || clean.isEmpty()) return false
+        val safeRole = if (role.equals("model", ignoreCase = true)) "model" else "user"
+        val payload = JSONObject().put(
+            "clientContent",
+            JSONObject()
+                .put(
+                    "turns",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", safeRole)
+                            .put("parts", JSONArray().put(JSONObject().put("text", clean.take(600))))
+                    )
+                )
+                .put("turnComplete", false)
+        )
+        return runCatching { ws.send(payload.toString()) }.getOrDefault(false)
+    }
+
     fun sendContextAnnouncement(text: String) {
         val ws = webSocket ?: return
         if (!setupComplete.get() || text.isBlank()) return
@@ -971,6 +1063,7 @@ class GeminiLiveClient(
                     "dispatch_tasks" -> toolHandler.dispatchTasks(args.optString("goal", ""))
                     "get_task_status" -> toolHandler.getTaskStatus()
                     "stop_all_tasks" -> toolHandler.stopAllTasks()
+                    "remember_fact" -> toolHandler.rememberFact(args.optString("fact", ""))
                     "go_to_sleep" -> toolHandler.goToSleep()
                     else -> "Unknown bridge tool: $name"
                 }
@@ -1106,8 +1199,20 @@ class GeminiLiveClient(
             )
             put(
                 JSONObject()
+                    .put("name", "remember_fact")
+                    .put("description", "Save a durable personal fact or user preference to LYRA's unified memory.")
+                    .put(
+                        "parameters",
+                        JSONObject()
+                            .put("type", "OBJECT")
+                            .put("properties", JSONObject().put("fact", JSONObject().put("type", "STRING")))
+                            .put("required", JSONArray().put("fact"))
+                    )
+            )
+            put(
+                JSONObject()
                     .put("name", "go_to_sleep")
-                    .put("description", "Close live session and return to sleep/wake mode to save API cost.")
+                    .put("description", "Close live session and return to standby mode to save API cost.")
             )
         }
 
@@ -1207,8 +1312,9 @@ class GeminiLiveClient(
     companion object {
         const val API_V1_BETA = "v1beta"
         const val API_V1_ALPHA = "v1alpha"
-        private const val SETUP_TIMEOUT_MS = 15_000L
-        private const val PROBE_TIMEOUT_MS = 6_500L
+        private const val SETUP_TIMEOUT_MS = 12_000L
+        private const val FAST_PROBE_TIMEOUT_MS = 3_500L
+        private const val PROBE_TIMEOUT_MS = 4_500L
         private const val NARRATION_TIMEOUT_MS = 16_000L
         private const val MAX_MODEL_PAGES = 5
         private const val MAX_WS_PROBE_CANDIDATES = 10
@@ -1388,9 +1494,10 @@ class GeminiLiveClient(
         )
 
         private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(4, 3, TimeUnit.MINUTES))
+            .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
-            .pingInterval(25, TimeUnit.SECONDS)
+            .pingInterval(20, TimeUnit.SECONDS)
             .build()
     }
 }

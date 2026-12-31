@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.lyra.ai.core.brain.LyraUnifiedBrain
+import com.lyra.ai.core.brain.UnifiedBrainState
 import com.lyra.ai.core.coding.CodingAssistant
 import com.lyra.ai.core.coding.CodingUiState
 import com.lyra.ai.core.coding.DevJobManager
@@ -19,12 +21,14 @@ import com.lyra.ai.core.data.UnifiedMemoryEngine
 import com.lyra.ai.core.data.db.ChatMessageEntity
 import com.lyra.ai.core.data.db.ChatSessionEntity
 import com.lyra.ai.core.llm.LlmMessage
+import com.lyra.ai.core.llm.LlmProviderType
 import com.lyra.ai.core.llm.LlmRouter
 import com.lyra.ai.core.llm.StreamEvent
 import com.lyra.ai.core.security.ApiKeyStore
 import com.lyra.ai.core.shizuku.ShizukuBridge
 import com.lyra.ai.core.termux.TermuxBridge
 import com.lyra.ai.core.tools.TaskDispatcher
+import com.lyra.ai.core.voice.LyraLiveService
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -68,8 +72,12 @@ class ChatViewModel(
     private val devJobManager: DevJobManager? = null,
     private val termuxBridge: TermuxBridge? = null,
     private val shizukuBridge: ShizukuBridge? = null,
-    private val unifiedMemory: UnifiedMemoryEngine? = null
+    private val unifiedMemory: UnifiedMemoryEngine? = null,
+    private val unifiedBrain: LyraUnifiedBrain? = null
 ) : ViewModel() {
+
+    val brainState: StateFlow<UnifiedBrainState> = unifiedBrain?.state
+        ?: MutableStateFlow(UnifiedBrainState())
 
     val codingState: StateFlow<CodingUiState> = codingAssistant?.state
         ?: MutableStateFlow(CodingUiState())
@@ -336,6 +344,27 @@ class ChatViewModel(
                 return@launch
             }
 
+            // Unified single-brain bridge: when Gemini Live is actively connected on the same session,
+            // route typed Gemini prompts straight into the Live WebSocket so the exact same brain replies
+            // instantly in BOTH real-time voice audio and synced chat transcript!
+            val canRouteToLive = attachment == null &&
+                prefs.activeProvider == LlmProviderType.GEMINI &&
+                LyraLiveService.isLiveConnected()
+            if (canRouteToLive && LyraLiveService.sendTextTurn(text)) {
+                localState.update {
+                    it.copy(
+                        input = if (overrideText == null) "" else it.input,
+                        pendingAttachment = null,
+                        errorBanner = null
+                    )
+                }
+                prefsRepo.incrementUsage()
+                if (prefs.autoRememberAfterChat && text.length >= 12) {
+                    extractAndSaveFactsAsync(text, "", prefs, apiKey)
+                }
+                return@launch
+            }
+
             latestAttachmentInSession = attachment
             localState.update {
                 it.copy(
@@ -358,14 +387,19 @@ class ChatViewModel(
                 )
             }
 
-            val memoryBlock = memoryStore.buildRelevantMemoryContext(text)
-            val liveDevContext = codingAssistant?.buildLiveContextForChat().orEmpty()
-            val unifiedBlock = unifiedMemory?.buildUnifiedContext(
+            val systemPrompt = unifiedBrain?.buildSystemPrompt(
+                prefs = prefs,
                 query = text,
-                activeProject = codingAssistant?.state?.value?.activeProject.orEmpty(),
-                activeSessionId = sessionId
-            ).orEmpty()
-            val systemPrompt = buildString {
+                sessionId = sessionId,
+                forVoice = false
+            ) ?: buildString {
+                val memoryBlock = memoryStore.buildRelevantMemoryContext(text)
+                val liveDevContext = codingAssistant?.buildLiveContextForChat().orEmpty()
+                val unifiedBlock = unifiedMemory?.buildUnifiedContext(
+                    query = text,
+                    activeProject = codingAssistant?.state?.value?.activeProject.orEmpty(),
+                    activeSessionId = sessionId
+                ).orEmpty()
                 appendLine(prefs.persona)
                 appendLine(prefs.language.instruction)
                 appendLine(prefs.voicePreset.stylePrompt)
@@ -411,6 +445,9 @@ class ChatViewModel(
                         StreamEvent.Done -> {
                             val finalText = replyBuffer.toString().ifBlank { "Mujhe koi jawab nahi mila. Dobara poochho." }
                             chatRepo.addMessage(sessionId = sessionId, role = "model", content = finalText)
+                            // Keep any active Live session context silently synchronized with this REST chat turn
+                            LyraLiveService.syncBackgroundMessage("user", text)
+                            LyraLiveService.syncBackgroundMessage("model", finalText)
                             localState.update { it.copy(isStreaming = false, streamingBuffer = "") }
                             if (prefs.autoRememberAfterChat && text.length >= 12) {
                                 extractAndSaveFactsAsync(text, finalText, prefs, apiKey)

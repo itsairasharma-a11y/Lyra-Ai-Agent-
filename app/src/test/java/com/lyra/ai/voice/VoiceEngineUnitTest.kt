@@ -2,15 +2,13 @@ package com.lyra.ai.voice
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.lyra.ai.core.brain.LyraUnifiedBrain
 import com.lyra.ai.core.data.PauseAfterSpeak
+import com.lyra.ai.core.voice.EnergyGate
 import com.lyra.ai.core.voice.GeminiLiveClient
 import com.lyra.ai.core.voice.LyraTtsManager
 import com.lyra.ai.core.voice.VoiceDiagnosticsLog
 import com.lyra.ai.core.voice.VoiceLogLevel
-import com.lyra.ai.core.wakeword.EnergyGate
-import com.lyra.ai.core.wakeword.SherpaWakeWordEngine
-import com.lyra.ai.core.wakeword.WakeModelManager
-import com.lyra.ai.core.wakeword.WakeModelSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -70,32 +68,39 @@ class VoiceEngineUnitTest {
     }
 
     @Test
-    fun `wake model manager identifies complete vs missing assets`() {
-        val missingCheck = WakeModelManager.inspectNames(
-            source = WakeModelSource.MISSING,
-            names = listOf("tokens.txt")
+    fun `unified brain shares identical memory and dev context between chat and live`() {
+        val memory = "=== LONG-TERM MEMORY ===\n- Likes concise Hinglish replies"
+        val dev = "Active project: calc-app (building 60%)"
+        val textPrompt = LyraUnifiedBrain.composeSystemPrompt(
+            persona = "You are LYRA.",
+            languageInstruction = "Reply in Hinglish.",
+            presetPrompt = "Be crisp.",
+            userName = "Ankush",
+            liveDevContext = dev,
+            unifiedMemoryContext = memory,
+            forVoice = false
         )
-        assertFalse(missingCheck.allRequiredPresent)
-        assertTrue("encoder*.onnx" in missingCheck.missing)
-        assertTrue("keywords.txt" in missingCheck.missing)
-
-        val completeCheck = WakeModelManager.inspectNames(
-            source = WakeModelSource.ASSETS,
-            names = listOf(
-                "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
-                "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
-                "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
-                "tokens.txt",
-                "keywords.txt"
-            ),
-            sizeProvider = { 1024L }
+        val voicePrompt = LyraUnifiedBrain.composeSystemPrompt(
+            persona = "You are LYRA.",
+            languageInstruction = "Reply in Hinglish.",
+            presetPrompt = "Be crisp.",
+            userName = "Ankush",
+            liveDevContext = dev,
+            unifiedMemoryContext = memory,
+            forVoice = true
         )
-        assertTrue(completeCheck.allRequiredPresent)
-        assertEquals(5120L, completeCheck.totalSizeBytes)
+        assertTrue(textPrompt.contains("UNIFIED BRAIN"))
+        assertTrue(voicePrompt.contains("UNIFIED BRAIN"))
+        assertTrue(textPrompt.contains(memory))
+        assertTrue(voicePrompt.contains(memory))
+        assertTrue(textPrompt.contains(dev))
+        assertTrue(voicePrompt.contains(dev))
+        assertTrue(voicePrompt.contains("FAST VOICE MODE"))
+        assertFalse(textPrompt.contains("FAST VOICE MODE"))
     }
 
     @Test
-    fun `gemini live setup includes affective dialog, input transcription, resumption, and manual VAD`() {
+    fun `gemini live setup includes affective dialog, input transcription, resumption, remember_fact, and manual VAD`() {
         val client = GeminiLiveClient()
         val setupJson = client.buildSetupMessage(
             modelId = "gemini-3.8-live",
@@ -117,21 +122,10 @@ class VoiceEngineUnitTest {
                 .getJSONObject("automaticActivityDetection")
                 .getBoolean("disabled")
         )
-    }
-
-    @Test
-    fun `sherpa wake word engine reports accurate readiness and calibrates threshold`() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val engine = SherpaWakeWordEngine(context)
-        val expectedReady = WakeModelManager.inspect(context).allRequiredPresent &&
-            SherpaWakeWordEngine.isSherpaClassPresent()
-        assertEquals(expectedReady, engine.isReady)
-        assertTrue(engine.statusMessage.isNotBlank())
-
-        engine.setSensitivity(0.15f)
-        assertEquals(0.55f, engine.mappedThreshold(), 0.001f)
-        engine.setSensitivity(0.60f)
-        assertEquals(0.10f, engine.mappedThreshold(), 0.001f)
+        val fnDecls = setupJson.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
+        val fnNames = (0 until fnDecls.length()).map { fnDecls.getJSONObject(it).getString("name") }
+        assertTrue("remember_fact" in fnNames)
+        assertTrue("dispatch_tasks" in fnNames)
     }
 
     @Test

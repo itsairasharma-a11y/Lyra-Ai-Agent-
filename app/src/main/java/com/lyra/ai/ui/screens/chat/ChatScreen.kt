@@ -93,6 +93,7 @@ fun ChatScreen(
     onOpenVoiceEngine: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val brainState by viewModel.brainState.collectAsStateWithLifecycle()
     val codingState by viewModel.codingState.collectAsStateWithLifecycle()
     val devJobs by viewModel.devJobs.collectAsStateWithLifecycle()
     val liveSnap by LyraLiveService.snapshot.collectAsStateWithLifecycle()
@@ -328,6 +329,23 @@ fun ChatScreen(
                 ) {
                     items(state.messages, key = { it.id }) { message ->
                         ChatBubble(message = message)
+                    }
+                    if (brainState.liveUserPartial.isNotBlank()) {
+                        item(key = "live_user_partial") {
+                            ChatBubble(
+                                message = ChatMessageEntity(
+                                    id = -101L,
+                                    sessionId = state.activeSessionId,
+                                    role = "user",
+                                    content = "[Live] ${brainState.liveUserPartial}"
+                                )
+                            )
+                        }
+                    }
+                    if (brainState.liveModelPartial.isNotBlank()) {
+                        item(key = "live_model_partial") {
+                            StreamingBubble(text = brainState.liveModelPartial)
+                        }
                     }
                     if (state.isStreaming) {
                         item(key = "streaming_bubble") {

@@ -1,17 +1,17 @@
-package com.lyra.ai.core.wakeword
+package com.lyra.ai.core.voice
 
 import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
- * Adaptive RMS Voice Activity Detection gate:
+ * Adaptive RMS Voice Activity Detection gate for low-latency Gemini Live streaming:
  * - Tracks rolling ambient noise floor during quiet frames.
  * - Uses a dynamic threshold above the noise floor (clamped safely).
- * - Applies a configurable hangover window so brief pauses inside a sentence stay active.
+ * - Uses a tight hangover window so natural mid-sentence pauses stay active without lagging turn-end.
  */
 class EnergyGate(
-    private var rmsThreshold: Float = 0.015f,
-    private val hangoverMs: Long = 360L
+    private var rmsThreshold: Float = 0.014f,
+    private val hangoverMs: Long = 260L
 ) {
     private var noiseFloor: Float = 0.008f
     private var lastSpeechActiveMs: Long = 0L
@@ -22,7 +22,7 @@ class EnergyGate(
 
     fun currentNoiseFloor(): Float = noiseFloor
 
-    fun effectiveThreshold(): Float = max(rmsThreshold, noiseFloor * 2.6f).coerceIn(0.008f, 0.30f)
+    fun effectiveThreshold(): Float = max(rmsThreshold, noiseFloor * 2.5f).coerceIn(0.008f, 0.30f)
 
     fun reset() {
         noiseFloor = 0.008f
@@ -48,11 +48,9 @@ class EnergyGate(
         val above = rms >= threshold
         if (above) {
             lastSpeechActiveMs = nowMs
-            // Slow upward drift prevents a loud environment from locking permanently.
             noiseFloor = (noiseFloor * 0.995f + rms * 0.005f).coerceIn(0.003f, 0.08f)
             return true
         }
-        // Adapt noise floor quickly downward and moderately upward on quiet frames.
         val alpha = if (rms < noiseFloor) 0.15f else 0.04f
         noiseFloor = (noiseFloor * (1f - alpha) + rms * alpha).coerceIn(0.003f, 0.08f)
         return (nowMs - lastSpeechActiveMs) in 0..hangoverMs

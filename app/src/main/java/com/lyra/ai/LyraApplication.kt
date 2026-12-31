@@ -3,6 +3,7 @@ package com.lyra.ai
 import android.app.Application
 import com.lyra.ai.core.accessibility.ScreenControllerRouter
 import com.lyra.ai.core.agentic.AgenticRunner
+import com.lyra.ai.core.brain.LyraUnifiedBrain
 import com.lyra.ai.core.coding.CodingAssistant
 import com.lyra.ai.core.coding.DevJobManager
 import com.lyra.ai.core.data.ChatRepository
@@ -54,8 +55,6 @@ import com.lyra.ai.core.tools.impl.TapScreenTool
 import com.lyra.ai.core.tools.impl.TouchGuardTool
 import com.lyra.ai.core.tools.impl.TypeTextTool
 import com.lyra.ai.core.tools.impl.buildTermuxApiTools
-import com.lyra.ai.core.wakeword.WakeWordEngine
-import com.lyra.ai.core.wakeword.WakeWordFactory
 
 class AppContainer(application: Application) {
     val appContext = application
@@ -73,9 +72,6 @@ class AppContainer(application: Application) {
     // Phase 1B bridges
     val termuxBridge = TermuxBridge(application, database.lyraDao())
     val shizukuBridge = ShizukuBridge(application)
-
-    // Phase 2 wake word engine
-    val wakeWordEngine: WakeWordEngine = WakeWordFactory.create(application)
 
     // Phase 1B & Phase 3 tool engine
     val safetyGate = SafetyGate(database.lyraDao())
@@ -178,6 +174,15 @@ class AppContainer(application: Application) {
             agenticRunner.stop()
             codingAssistant.stop()
         }
+    )
+
+    // Single central brain shared identically by BOTH Gemini Chat and Gemini Live Voice
+    val unifiedBrain = LyraUnifiedBrain(
+        chatRepo = chatRepo,
+        memoryStore = memoryStore,
+        unifiedMemory = unifiedMemory,
+        codingAssistant = codingAssistant,
+        taskDispatcher = taskDispatcher
     )
 }
 

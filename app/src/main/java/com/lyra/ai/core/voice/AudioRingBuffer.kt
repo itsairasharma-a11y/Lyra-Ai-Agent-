@@ -1,11 +1,11 @@
-package com.lyra.ai.core.wakeword
+package com.lyra.ai.core.voice
 
 /**
- * Thread-safe 2-second circular PCM ring buffer at 16 kHz (32,000 samples).
- * Preserves pre-roll audio so the user's words immediately after wake are replayed on reconnect.
+ * Thread-safe 1.5-second circular PCM ring buffer at 16 kHz (24,000 samples).
+ * Preserves brief pre-roll audio so the start of a user's first word isn't clipped on Live reconnect.
  */
 class AudioRingBuffer(
-    private val capacitySamples: Int = SAMPLE_RATE_16K * 2
+    private val capacitySamples: Int = SAMPLE_RATE_16K * 3 / 2
 ) {
     private val buffer = ShortArray(capacitySamples)
     private var writePos = 0

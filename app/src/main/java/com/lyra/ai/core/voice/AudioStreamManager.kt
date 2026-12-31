@@ -17,8 +17,6 @@ import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import com.lyra.ai.core.wakeword.AudioRingBuffer
-import com.lyra.ai.core.wakeword.EnergyGate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,7 +33,6 @@ import java.util.concurrent.atomic.AtomicLong
 
 data class AudioRouteStatus(
     val capturing: Boolean = false,
-    val wakeWordOnlyMode: Boolean = false,
     val routeLabel: String = "Idle",
     val isBluetoothActive: Boolean = false,
     val isHeadsetConnected: Boolean = false,
@@ -46,13 +43,12 @@ data class AudioRouteStatus(
 )
 
 /**
- * Full-duplex audio pipeline for LYRA Live Voice:
- * - 16 kHz PCM16 mic capture (40 ms chunks) with AEC + NoiseSuppressor + AGC
+ * Low-latency full-duplex audio pipeline for LYRA's Unified Gemini Live Brain:
+ * - 16 kHz PCM16 mic capture (20 ms chunks) with AEC + NoiseSuppressor + AGC
  * - 24 kHz PCM16 playback with bounded queue + generation-safe flushPlayback()
  * - Smart AudioDeviceCallback routing (Bluetooth SCO/BLE -> Wired/USB headset -> Speakerphone)
  * - Automatic AudioRecord recovery on call/interruption read errors
  * - Restores saved AudioManager mode on stop()
- * - Lightweight wake-word-only capture mode for low-power sleep listening
  */
 class AudioStreamManager(
     private val context: Context,
@@ -76,7 +72,6 @@ class AudioStreamManager(
 
     private val muted = AtomicBoolean(false)
     private val running = AtomicBoolean(false)
-    private val wakeOnlyMode = AtomicBoolean(false)
     private val lastModelAudioEndMs = AtomicLong(0L)
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
     private var previousSpeakerState: Boolean = false
@@ -129,7 +124,7 @@ class AudioStreamManager(
         onMicPcmChunk: (pcmBytes: ByteArray, samples: ShortArray, length: Int, amplitude: Float, isSpeech: Boolean) -> Unit,
         onPlaybackAmplitude: (Float) -> Unit
     ): Boolean {
-        if (running.get() && !wakeOnlyMode.get()) return true
+        if (running.get()) return true
         stop()
 
         val recorder = createInitializedRecorder(MediaRecorder.AudioSource.VOICE_COMMUNICATION) ?: run {
@@ -187,7 +182,6 @@ class AudioStreamManager(
 
         audioRecord = recorder
         audioTrack = track
-        wakeOnlyMode.set(false)
         energyGate.reset()
         running.set(true)
 
@@ -278,65 +272,8 @@ class AudioStreamManager(
         return true
     }
 
-    /**
-     * Low-power microphone capture loop strictly for on-device Wake Word listening during sleep.
-     * Avoids holding AudioTrack, audio mode, or audio focus.
-     */
-    @SuppressLint("MissingPermission")
-    fun startWakeWordOnly(
-        scope: CoroutineScope,
-        onSamples: (samples: ShortArray, length: Int, amplitude: Float) -> Unit
-    ): Boolean {
-        if (running.get() && wakeOnlyMode.get()) return true
-        stop()
-
-        val recorder = createInitializedRecorder(MediaRecorder.AudioSource.VOICE_RECOGNITION) ?: run {
-            VoiceDiagnosticsLog.warn("Audio", "Wake-word-only AudioRecord unavailable")
-            return false
-        }
-        attachAudioEffects(recorder.audioSessionId)
-        audioRecord = recorder
-        wakeOnlyMode.set(true)
-        energyGate.reset()
-        running.set(true)
-        runCatching { recorder.startRecording() }
-
-        captureJob = scope.launch(Dispatchers.IO) {
-            val frameSamples = ShortArray(CHUNK_SAMPLES)
-            var activeRecorder = recorder
-            var consecutiveErrors = 0
-            while (isActive && running.get()) {
-                val read = runCatching { activeRecorder.read(frameSamples, 0, frameSamples.size) }.getOrDefault(AudioRecord.ERROR)
-                if (read <= 0) {
-                    consecutiveErrors++
-                    if (consecutiveErrors >= MAX_CONSECUTIVE_READ_ERRORS) {
-                        val recovered = recreateRecorder(MediaRecorder.AudioSource.VOICE_RECOGNITION)
-                        if (recovered != null) {
-                            activeRecorder = recovered
-                            consecutiveErrors = 0
-                            continue
-                        } else {
-                            break
-                        }
-                    }
-                    delay(WAKE_READ_ERROR_BACKOFF_MS)
-                    continue
-                }
-                consecutiveErrors = 0
-                val amp = energyGate.computeNormalizedRms(frameSamples, read)
-                ringBuffer.write(frameSamples, read)
-                if (energyGate.updateAndIsSpeech(amp)) {
-                    onSamples(frameSamples, read, amp)
-                }
-            }
-        }
-        updateRouteSnapshot()
-        VoiceDiagnosticsLog.info("Audio", "Wake-word-only capture started")
-        return true
-    }
-
     fun playPcm24k(pcmBytes: ByteArray, onAmplitude: (Float) -> Unit) {
-        if (!running.get() || wakeOnlyMode.get() || pcmBytes.isEmpty()) return
+        if (!running.get() || pcmBytes.isEmpty()) return
         val ch = playbackChannel ?: return
         val packet = PlaybackPacket(pcmBytes, playbackGeneration.get(), onAmplitude)
         if (!ch.trySend(packet).isSuccess) {
@@ -367,7 +304,6 @@ class AudioStreamManager(
 
     fun stop() {
         if (!running.getAndSet(false) && audioRecord == null && audioTrack == null) return
-        wakeOnlyMode.set(false)
         playbackGeneration.incrementAndGet()
 
         captureJob?.cancel()
@@ -478,14 +414,14 @@ class AudioStreamManager(
         unregisterDeviceCallback()
         val cb = object : AudioDeviceCallback() {
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-                if (running.get() && !wakeOnlyMode.get()) {
+                if (running.get()) {
                     applySmartAudioRouting()
                     updateRouteSnapshot()
                 }
             }
 
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-                if (running.get() && !wakeOnlyMode.get()) {
+                if (running.get()) {
                     applySmartAudioRouting()
                     updateRouteSnapshot()
                 }
@@ -557,14 +493,12 @@ class AudioStreamManager(
         val hasBt = outputs.any { isBluetoothDevice(it.type) }
         val hasWired = outputs.any { isWiredHeadsetDevice(it.type) }
         val label = when {
-            wakeOnlyMode.get() -> "Wake-word mic"
             hasBt -> "Bluetooth"
             hasWired -> "Wired/USB headset"
             else -> "Speakerphone"
         }
         _routeStatus.value = AudioRouteStatus(
             capturing = running.get(),
-            wakeWordOnlyMode = wakeOnlyMode.get(),
             routeLabel = label,
             isBluetoothActive = hasBt,
             isHeadsetConnected = hasWired,
@@ -650,12 +584,11 @@ class AudioStreamManager(
     companion object {
         const val MIC_SAMPLE_RATE = 16_000
         const val PLAY_SAMPLE_RATE = 24_000
-        const val CHUNK_SAMPLES = 640 // 40 ms @ 16 kHz for lower latency
-        const val BARGE_IN_GATE_MS = 160L
+        const val CHUNK_SAMPLES = 320 // 20 ms @ 16 kHz for ultra-low Live latency
+        const val BARGE_IN_GATE_MS = 100L
         private const val PLAYBACK_QUEUE_CAPACITY = 48
         private const val MAX_CONSECUTIVE_READ_ERRORS = 12
         private const val READ_ERROR_BACKOFF_MS = 60L
-        private const val WAKE_READ_ERROR_BACKOFF_MS = 120L
         private val EMPTY_BYTES = ByteArray(0)
     }
 }
